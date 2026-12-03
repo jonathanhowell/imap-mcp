@@ -120,14 +120,21 @@ describe("body-service", () => {
     expect(result.attachments[0].filename).toBe("file.bin");
   });
 
-  it("parseBodyStructure uses 'attachment' as default filename when no name present", () => {
+  it("parseBodyStructure uses 'attachment.<ext>' as default filename when no name present", () => {
     const root: MessageStructureObject = {
       type: "application/octet-stream",
       disposition: "attachment",
       size: 100,
     };
     const result = parseBodyStructure(root);
-    expect(result.attachments[0].filename).toBe("attachment");
+    expect(result.attachments[0].filename).toBe("attachment.bin");
+  });
+
+  it("default filename extension is derived from the MIME type", () => {
+    const names = ["application/pdf", "image/jpeg", "image/png", "application/vnd.weird+json"].map(
+      (type) => parseBodyStructure({ type, disposition: "attachment" }).attachments[0].filename
+    );
+    expect(names).toEqual(["attachment.pdf", "attachment.jpg", "attachment.png", "attachment.bin"]);
   });
 
   // text/calendar inline part tests

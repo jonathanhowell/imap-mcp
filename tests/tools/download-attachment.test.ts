@@ -5,19 +5,35 @@ import { join } from "node:path";
 import { Readable } from "stream";
 import { handleDownloadAttachment } from "../../src/tools/download-attachment.js";
 import type { ConnectionManager } from "../../src/connections/index.js";
+import {
+  parseBodyStructure,
+  type MessageStructureObject,
+} from "../../src/services/body-service.js";
 
 // Helper to build a mock lock
 function makeMockLock() {
   return { release: vi.fn() };
 }
 
-// Helper to build a mock ConnectionManager whose client.download() returns a mock stream
-function makeMockManager(downloadResult: {
-  meta: { filename?: string; contentType: string; expectedSize: number };
-  content: Readable;
-}): ConnectionManager {
+// Helper to build a mock ConnectionManager whose client.download() returns a mock stream.
+// fetchOne returns a single-part BODYSTRUCTURE matching meta unless one is given.
+function makeMockManager(
+  downloadResult: {
+    meta: { filename?: string; contentType: string; expectedSize: number };
+    content: Readable;
+  },
+  bodyStructure?: MessageStructureObject
+): ConnectionManager {
+  const { meta } = downloadResult;
+  const structure = bodyStructure ?? {
+    part: "2",
+    type: meta.contentType,
+    disposition: "attachment",
+    ...(meta.filename !== undefined ? { dispositionParameters: { filename: meta.filename } } : {}),
+  };
   const client = {
     getMailboxLock: vi.fn().mockResolvedValue(makeMockLock()),
+    fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure: structure }),
     download: vi.fn().mockResolvedValue(downloadResult),
   };
   return {
@@ -76,6 +92,7 @@ describe("download_attachment", () => {
   it("returns error ToolResult when part_id not found", async () => {
     const client = {
       getMailboxLock: vi.fn().mockResolvedValue(makeMockLock()),
+      fetchOne: vi.fn().mockResolvedValue(undefined),
       download: vi.fn().mockRejectedValue(new Error("part not found")),
     };
     const manager = {
@@ -350,5 +367,105 @@ describe("download_attachment save_path", () => {
     );
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("attachments_dir");
+  });
+});
+
+describe("download_attachment filename matches read_message listing", () => {
+  let base: string;
+  beforeEach(async () => {
+    base = await realpath(await mkdtemp(join(tmpdir(), "imap-mcp-name-")));
+  });
+  afterEach(async () => {
+    await rm(base, { recursive: true, force: true });
+  });
+
+  // Forwarded Outlook invite: inline text/calendar with no disposition filename;
+  // imapflow's download meta carries no filename either.
+  const inviteStructure: MessageStructureObject = {
+    type: "multipart/mixed",
+    childNodes: [
+      { part: "1", type: "text/plain" },
+      { part: "2", type: "text/calendar", parameters: { method: "REQUEST" }, size: 7 },
+    ],
+  };
+
+  it("text/calendar part without a filename: same name as listing, saved file ends in .ics", async () => {
+    const listed = parseBodyStructure(inviteStructure).attachments;
+    expect(listed).toHaveLength(1);
+    const manager = makeMockManager(
+      {
+        meta: { contentType: "text/calendar", expectedSize: 7 },
+        content: Readable.from([Buffer.from("BEGIN:V")]),
+      },
+      inviteStructure
+    );
+
+    const result = await handleDownloadAttachment(
+      {
+        account: "personal",
+        uid: 228424,
+        part_id: listed[0].part_id,
+        save_path: "personal/228424/",
+      },
+      manager,
+      base
+    );
+
+    expect(result.isError).toBe(false);
+    const data = JSON.parse(result.content[0].text);
+    expect(data.filename).toBe(listed[0].filename);
+    expect(data.filename).toBe("invite.ics");
+    expect(data.saved_to).toBe(join(base, "personal", "228424", "invite.ics"));
+    expect(data.saved_to.endsWith(".ics")).toBe(true);
+  });
+
+  it("non-calendar part with only a Content-Type name: same name as listing", async () => {
+    const structure: MessageStructureObject = {
+      type: "multipart/mixed",
+      childNodes: [
+        { part: "1", type: "text/plain" },
+        { part: "2", type: "application/pdf", parameters: { name: "statement.pdf" }, size: 3 },
+      ],
+    };
+    const listed = parseBodyStructure(structure).attachments;
+    const manager = makeMockManager(
+      {
+        meta: { contentType: "application/pdf", expectedSize: 3 },
+        content: Readable.from([Buffer.from("%PD")]),
+      },
+      structure
+    );
+
+    const result = await handleDownloadAttachment(
+      { account: "test", uid: 7, part_id: "2" },
+      manager
+    );
+
+    expect(result.isError).toBe(false);
+    const data = JSON.parse(result.content[0].text);
+    expect(listed[0].filename).toBe("statement.pdf");
+    expect(data.filename).toBe(listed[0].filename);
+  });
+
+  it("nameless part falls back to attachment.<ext> from the MIME type", async () => {
+    const structure: MessageStructureObject = {
+      type: "multipart/mixed",
+      childNodes: [
+        { part: "1", type: "text/plain" },
+        { part: "2", type: "application/pdf", disposition: "attachment", size: 3 },
+      ],
+    };
+    const result = await handleDownloadAttachment(
+      { account: "test", uid: 7, part_id: "2" },
+      makeMockManager(
+        {
+          meta: { contentType: "application/pdf", expectedSize: 3 },
+          content: Readable.from([Buffer.from("%PD")]),
+        },
+        structure
+      )
+    );
+    expect(JSON.parse(result.content[0].text).filename).toBe("attachment.pdf");
+    expect(parseBodyStructure(structure).attachments[0].filename).toBe("attachment.pdf");
   });
 });

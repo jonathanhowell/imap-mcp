@@ -4,6 +4,7 @@ import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { AttachmentDownload, AttachmentSaved } from "../types.js";
+import { attachmentFilename, findPart, type MessageStructureObject } from "./body-service.js";
 
 function expandHome(p: string): string {
   return p === "~" || p.startsWith("~/") ? join(homedir(), p.slice(1)) : p;
@@ -82,6 +83,10 @@ export async function resolveSavePath(
  * base64-encoded content, or — when `save` is given — writes the decoded
  * bytes to disk and returns `saved_to` instead of `content`.
  *
+ * The filename comes from the part's BODYSTRUCTURE node via the same helper
+ * the read_message listing uses, so both report the same name. Pass
+ * `structure` when the caller already fetched it; otherwise it is fetched here.
+ *
  * Acquires a mailbox lock for the specified folder, downloads the body part,
  * buffers the readable stream, and always releases the lock in a finally block.
  */
@@ -90,17 +95,27 @@ export async function downloadAttachment(
   folder: string,
   uid: number,
   partId: string,
-  save?: { root: string; path: string }
+  save?: { root: string; path: string },
+  structure?: MessageStructureObject
 ): Promise<AttachmentDownload | AttachmentSaved> {
   const lock = await client.getMailboxLock(folder, { readOnly: true });
   try {
+    if (structure === undefined) {
+      const msg = await client.fetchOne(String(uid), { bodyStructure: true }, { uid: true });
+      structure = (msg && msg.bodyStructure) || undefined;
+    }
+    const node = structure !== undefined ? findPart(structure, partId) : undefined;
     const { meta, content } = await client.download(uid, partId, { uid: true });
     const chunks: Buffer[] = [];
     for await (const chunk of content as Readable) {
       chunks.push(chunk as Buffer);
     }
     const data = Buffer.concat(chunks);
-    const filename = meta.filename ?? "attachment";
+    // No matching node (unexpected): fall back to imapflow's header-derived
+    // name, still through the helper so the result always has an extension.
+    const filename = node
+      ? attachmentFilename(node)
+      : (meta.filename ?? attachmentFilename({ type: meta.contentType }));
 
     if (save !== undefined) {
       const target = await resolveSavePath(save.root, save.path, filename);

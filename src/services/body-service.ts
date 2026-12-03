@@ -21,6 +21,80 @@ export interface MessageStructureObject {
   size?: number;
 }
 
+/** File extensions for MIME types whose subtype is not itself a usable extension. */
+const MIME_EXTENSIONS: Record<string, string> = {
+  "application/octet-stream": "bin",
+  "application/msword": "doc",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.ms-powerpoint": "ppt",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/vnd.oasis.opendocument.text": "odt",
+  "application/vnd.oasis.opendocument.spreadsheet": "ods",
+  "application/x-zip-compressed": "zip",
+  "application/x-7z-compressed": "7z",
+  "application/x-rar-compressed": "rar",
+  "application/gzip": "gz",
+  "application/x-gzip": "gz",
+  "application/javascript": "js",
+  "application/ics": "ics",
+  "application/pkcs7-signature": "p7s",
+  "application/x-pkcs7-signature": "p7s",
+  "application/pgp-signature": "asc",
+  "image/jpeg": "jpg",
+  "image/svg+xml": "svg",
+  "audio/mpeg": "mp3",
+  "message/rfc822": "eml",
+  "text/plain": "txt",
+  "text/calendar": "ics",
+  "text/markdown": "md",
+};
+
+/**
+ * File extension (without the dot) for a MIME type: a known mapping, else the
+ * subtype when it is a plain short token (image/png -> png), else "bin".
+ */
+export function extensionForMime(mimeType: string): string {
+  const type = mimeType.toLowerCase().split(";")[0].trim();
+  const known = MIME_EXTENSIONS[type];
+  if (known) return known;
+  const subtype = type.split("/")[1] ?? "";
+  return /^[a-z0-9]{1,8}$/.test(subtype) ? subtype : "bin";
+}
+
+/**
+ * The one place an attachment's filename is derived — used by both the
+ * read_message attachment listing and download_attachment, so the two always
+ * agree. Order: Content-Disposition filename, Content-Type name, "invite.ics"
+ * for text/calendar, then "attachment.<ext>" from the MIME type. The fallback
+ * always carries an extension so a saved file is never extensionless.
+ */
+export function attachmentFilename(
+  node: Pick<MessageStructureObject, "type" | "dispositionParameters" | "parameters">
+): string {
+  const named = node.dispositionParameters?.filename ?? node.parameters?.["name"];
+  if (named) return named;
+  if (node.type.toLowerCase() === "text/calendar") return "invite.ics";
+  return `attachment.${extensionForMime(node.type)}`;
+}
+
+/**
+ * Find the BODYSTRUCTURE node for an IMAP section number. A single-part root
+ * has no `part` field and is section "1".
+ */
+export function findPart(
+  root: MessageStructureObject,
+  partId: string
+): MessageStructureObject | undefined {
+  if ((root.part ?? (root.childNodes?.length ? undefined : "1")) === partId) return root;
+  for (const child of root.childNodes ?? []) {
+    const found = findPart(child, partId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 export interface ParsedBodyStructure {
   textPartId: string | null;
   htmlPartId: string | null;
@@ -53,8 +127,7 @@ export function parseBodyStructure(root: MessageStructureObject): ParsedBodyStru
       const isMultipart = mainType === "multipart";
 
       if (!isAttachment && isText && subtype === "calendar") {
-        const filename =
-          node.dispositionParameters?.filename ?? node.parameters?.["name"] ?? "invite.ics";
+        const filename = attachmentFilename(node);
         attachments.push({
           part_id: part,
           filename,
@@ -66,8 +139,7 @@ export function parseBodyStructure(root: MessageStructureObject): ParsedBodyStru
       } else if (!isAttachment && isText && subtype === "html" && htmlPartId === null) {
         htmlPartId = part;
       } else if (isAttachment || (!isText && !isMultipart)) {
-        const filename =
-          node.dispositionParameters?.filename ?? node.parameters?.["name"] ?? "attachment";
+        const filename = attachmentFilename(node);
         attachments.push({
           part_id: part,
           filename,

@@ -1,7 +1,7 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ConnectionManager } from "../connections/index.js";
 import { downloadAttachment } from "../services/attachment-service.js";
-import { parseBodyStructure } from "../services/body-service.js";
+import { parseBodyStructure, type MessageStructureObject } from "../services/body-service.js";
 import type { ToolResult } from "../types.js";
 
 export const DOWNLOAD_ATTACHMENT_TOOL: Tool = {
@@ -103,6 +103,8 @@ export async function handleDownloadAttachment(
 
   // Resolve part_id: use directly if provided; otherwise look up by filename
   let resolvedPartId: string;
+  // Reused by downloadAttachment to name the file, so it is not fetched twice.
+  let structure: MessageStructureObject | undefined;
 
   if (part_id !== undefined) {
     // part_id wins — skip filename lookup
@@ -141,6 +143,7 @@ export async function handleDownloadAttachment(
         };
       }
       resolvedPartId = match.part_id;
+      structure = bodyStructure;
     } finally {
       lock.release();
     }
@@ -155,7 +158,8 @@ export async function handleDownloadAttachment(
       resolvedPartId,
       save_path !== undefined && attachmentsDir
         ? { root: attachmentsDir, path: save_path }
-        : undefined
+        : undefined,
+      structure
     );
     return {
       content: [{ type: "text", text: JSON.stringify(result) }],
