@@ -23,6 +23,10 @@ accounts:
     password: $WORK_IMAP_PASSWORD
     display_name: Work Email
 
+# Optional: the only directory download_attachment may save files into
+# (save_path). Omit to disable saving to disk.
+# attachments_dir: ~/Downloads/imap-mcp
+
 # Environment variables to set before starting the server:
 #   export PERSONAL_IMAP_PASSWORD="your-app-password-here"
 #   export WORK_IMAP_PASSWORD="your-work-password-here"

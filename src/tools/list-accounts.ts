@@ -10,8 +10,16 @@ export const LIST_ACCOUNTS_TOOL: Tool = {
 };
 
 export function handleListAccounts(manager: ConnectionManager): ToolResult {
-  const accountIds = manager.getAccountIds();
-  const accounts = accountIds.map((id) => {
+  const accounts = manager.getAccountIds().map((id) => describeAccount(manager, id));
+  return {
+    isError: false,
+    content: [{ type: "text", text: JSON.stringify(accounts) }],
+  };
+}
+
+/** Health entry for one account — shared by list_accounts and reconnect_account. */
+export function describeAccount(manager: ConnectionManager, id: string): Record<string, unknown> {
+  {
     const status = manager.getStatus(id);
     const cfg = manager.getConfig(id);
     const email = cfg?.email ?? cfg?.username ?? "";
@@ -59,18 +67,17 @@ export function handleListAccounts(manager: ConnectionManager): ToolResult {
       case "reconnecting":
         // SECURITY (T-13-03 / T-12-09 / V5 ASVS — RESEARCH Pitfall 1):
         // the reconnecting status object carries a raw err.message field
-        // (stamped in account-connection.ts at the reconnect-failure and
-        // initial-connect-failure sites). That raw text may include
-        // auth.user or transport metadata and MUST NOT be echoed. We
-        // hardcode last_error to null on this branch; the agent reads
-        // temporal context from `attempt` + `next_retry_at` instead.
+        // that may include auth.user or transport metadata and MUST NOT be
+        // echoed. last_error is the stock string from transientReason()
+        // (keyed on err.code only), so the agent can tell DNS failure from
+        // timeout without seeing raw text.
         return {
           ...baseEntry,
           status: "reconnecting",
           attempt: status.attempt,
           next_retry_at: status.nextRetryAt.toISOString(),
-          last_error: null,
-          last_error_at: null,
+          last_error: manager.getLastErrorReason(id),
+          last_error_at: manager.getLastErrorAt(id)?.toISOString() ?? null,
           last_connected_at: lastConnectedAt,
         };
       case "suspended":
@@ -85,9 +92,5 @@ export function handleListAccounts(manager: ConnectionManager): ToolResult {
           last_connected_at: lastConnectedAt,
         };
     }
-  });
-  return {
-    isError: false,
-    content: [{ type: "text", text: JSON.stringify(accounts) }],
-  };
+  }
 }

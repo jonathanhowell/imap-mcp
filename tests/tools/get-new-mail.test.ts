@@ -22,6 +22,7 @@ describe("handleGetNewMail — cache ready, query delegation", () => {
   }) {
     return {
       query: vi.fn(overrides.query ?? (() => ({ results: [], freshness: {} }))),
+      warm: vi.fn().mockResolvedValue(undefined),
     } as unknown as Poller;
   }
 
@@ -92,6 +93,7 @@ describe("CACHE-02 / D-14: cold-cache returns errors not isError=true", () => {
   function makeMockPoller(queryResult: ReturnType<Poller["query"]>) {
     return {
       query: vi.fn(() => queryResult),
+      warm: vi.fn().mockResolvedValue(undefined),
     } as unknown as Poller;
   }
 
@@ -128,5 +130,23 @@ describe("CACHE-02 / D-14: cold-cache returns errors not isError=true", () => {
     const parsed = JSON.parse((result.content[0] as { text: string }).text);
     expect(parsed.freshness).toBeDefined();
     expect(parsed.freshness.acctA.last_polled_at).toBe("2026-06-13T08:00:00.000Z");
+  });
+});
+
+describe("cold-cache guard", () => {
+  it("waits for the first poll (bounded) before querying", async () => {
+    const order: string[] = [];
+    const poller = {
+      warm: vi.fn(async () => {
+        order.push("warm");
+      }),
+      query: vi.fn(() => {
+        order.push("query");
+        return { cache_state: "warm", results: [], freshness: {}, stale: false };
+      }),
+    } as unknown as Poller;
+    await handleGetNewMail({ since: "2024-01-01T00:00:00Z", account: "a" }, poller);
+    expect(order).toEqual(["warm", "query"]);
+    expect(poller.warm).toHaveBeenCalledWith("a", 15_000);
   });
 });

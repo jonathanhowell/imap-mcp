@@ -8,12 +8,21 @@ export interface GetNewMailParams {
   exclude_keywords?: string[];
 }
 
+// Upper bound on how long a call blocks waiting for an account's first poll.
+const COLD_CACHE_WAIT_MS = 15_000;
+
 export const GET_NEW_MAIL_TOOL: Tool = {
   name: "get_new_mail",
   description:
     "Query messages that have arrived since a given timestamp. " +
     "Results are served from the in-memory cache — no IMAP round-trip. " +
-    "Cache is populated within seconds of server start and refreshed on the configured polling interval.",
+    "Cache is populated within seconds of server start and refreshed on the configured polling interval. " +
+    'Check cache_state first: "cold" means at least one account has not been polled yet ' +
+    "(see freshness[account].cache_state and errors) — results are incomplete and an empty list does NOT mean no new mail; " +
+    "retry shortly or use search_messages. A call on a cold cache waits up to 15s for the first poll. " +
+    "The response carries stale: true (top-level and per account under freshness) when an account's last successful poll " +
+    "is older than 3x the polling interval; freshness[account].poller_error says why. " +
+    "When stale, use search_messages for a live result or reconnect_account to recover.",
   inputSchema: {
     type: "object",
     properties: {
@@ -54,6 +63,9 @@ export async function handleGetNewMail(
   params: GetNewMailParams,
   poller: Poller
 ): Promise<ToolResult> {
+  // Cold start: rather than answer from an empty cache, run (or join) the first
+  // poll and wait a bounded time for it.
+  await poller.warm(params.account, COLD_CACHE_WAIT_MS);
   const result = poller.query(params.since, params.account, params.exclude_keywords);
   return {
     isError: false,

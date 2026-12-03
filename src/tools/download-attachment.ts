@@ -9,7 +9,9 @@ export const DOWNLOAD_ATTACHMENT_TOOL: Tool = {
   description:
     "Download an email attachment by account name, message UID, and either part ID or filename. " +
     "Provide part_id when known (faster). Provide filename when part ID is unknown — " +
-    "the server will look up the matching attachment by filename (case-insensitive).",
+    "the server will look up the matching attachment by filename (case-insensitive). " +
+    "By default the content is returned inline as base64. Pass save_path to write the decoded file to disk instead " +
+    "and get back { filename, mime_type, size, saved_to } — prefer this for anything but small files.",
   inputSchema: {
     type: "object",
     properties: {
@@ -37,6 +39,15 @@ export const DOWNLOAD_ATTACHMENT_TOOL: Tool = {
         type: "string",
         description: "Mailbox folder name (default: INBOX)",
       },
+      save_path: {
+        type: "string",
+        description:
+          "Save the decoded attachment to disk instead of returning base64. " +
+          "The path is relative to the server's configured attachments directory and cannot leave it: " +
+          "'.' saves under the attachment's own filename, 'invoices/' saves under that name in a subfolder, " +
+          "'invoices/march.pdf' sets the file name. Subfolders are created. " +
+          "Fails if the file already exists (never overwrites) or if no attachments directory is configured.",
+      },
     },
     required: ["account", "uid"],
   },
@@ -48,13 +59,30 @@ interface DownloadAttachmentArgs {
   part_id?: string;
   filename?: string;
   folder?: string;
+  save_path?: string;
 }
 
 export async function handleDownloadAttachment(
   args: DownloadAttachmentArgs,
-  manager: ConnectionManager
+  manager: ConnectionManager,
+  attachmentsDir?: string
 ): Promise<ToolResult> {
-  const { account, uid, part_id, filename, folder = "INBOX" } = args;
+  const { account, uid, part_id, filename, folder = "INBOX", save_path } = args;
+
+  // Saving is confined to the configured directory; without one it is off.
+  if (save_path !== undefined && !attachmentsDir) {
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            "Error: saving attachments to disk is not enabled — set attachments_dir in the server config, " +
+            "or omit save_path to receive the content inline",
+        },
+      ],
+      isError: true,
+    };
+  }
 
   // Runtime guard: at least one of part_id or filename is required
   if (part_id === undefined && filename === undefined) {
@@ -120,7 +148,15 @@ export async function handleDownloadAttachment(
   }
 
   try {
-    const result = await downloadAttachment(client, folder, uid, resolvedPartId);
+    const result = await downloadAttachment(
+      client,
+      folder,
+      uid,
+      resolvedPartId,
+      save_path !== undefined && attachmentsDir
+        ? { root: attachmentsDir, path: save_path }
+        : undefined
+    );
     return {
       content: [{ type: "text", text: JSON.stringify(result) }],
       isError: false,

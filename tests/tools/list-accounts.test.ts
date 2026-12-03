@@ -64,6 +64,11 @@ function makeManager(
       const account = accounts.find((a) => a.id === id);
       return account?.lastErrorAt ?? null;
     },
+    // Stock string (transientReason) — what list_accounts may surface.
+    getLastErrorReason: (id: string) => {
+      const account = accounts.find((a) => a.id === id);
+      return account?.lastErrorRaw ? "connection reset by server" : null;
+    },
   } as unknown as ConnectionManager;
 }
 
@@ -241,7 +246,7 @@ describe("HEALTH-02 / HEALTH-03: per-account health fields", () => {
     expect(accounts[0].last_error_at).toBe(null);
   });
 
-  it("reconnecting account exposes attempt + next_retry_at + last_error: null + last_error_at: null", () => {
+  it("reconnecting account exposes attempt + next_retry_at + stock last_error + last_error_at", () => {
     const manager = makeManager([
       {
         id: "retry",
@@ -249,6 +254,7 @@ describe("HEALTH-02 / HEALTH-03: per-account health fields", () => {
         status: "reconnecting",
         attempt: 3,
         lastErrorRaw: "ECONNRESET on imap.example.com",
+        lastErrorAt: new Date("2026-06-13T08:04:00.000Z"),
         lastConnectedAt: new Date("2026-06-12T08:30:00.000Z"),
       },
     ]);
@@ -257,9 +263,9 @@ describe("HEALTH-02 / HEALTH-03: per-account health fields", () => {
     expect(accounts[0].status).toBe("reconnecting");
     expect(accounts[0].attempt).toBe(3);
     expect(accounts[0].next_retry_at).toBe("2026-06-13T08:05:00.000Z");
-    // V5 ASVS — last_error MUST be null on reconnecting; do NOT echo lastErrorRaw
-    expect(accounts[0].last_error).toBe(null);
-    expect(accounts[0].last_error_at).toBe(null);
+    // V5 ASVS — last_error is the stock reason, never lastErrorRaw
+    expect(accounts[0].last_error).toBe("connection reset by server");
+    expect(accounts[0].last_error_at).toBe("2026-06-13T08:04:00.000Z");
   });
 
   it("reconnecting account: last_error MUST NOT contain the raw error message text (T-13-03 / V5 ASVS regression guard)", () => {

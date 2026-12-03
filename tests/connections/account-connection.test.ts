@@ -585,4 +585,163 @@ describe("HEALTH-02: lastErrorAt stamp + clear", () => {
     expect(conn.getLastError()).toBeNull();
     expect(conn.getLastErrorAt()).toBeNull();
   }, 30_000);
+
+  // --- Stall / silent-death regressions (2026-11 incident) ---
+
+  it("a connect() that never settles is abandoned after 60s and retried", async () => {
+    const { ImapFlow } = await import("imapflow");
+    const MockImapFlow = vi.mocked(ImapFlow);
+    const clients: ReturnType<typeof makeMockClient>[] = [];
+    MockImapFlow.mockImplementation(function () {
+      // First client hangs forever; every later one connects.
+      const c = makeMockClient(
+        clients.length === 0 ? { connect: () => new Promise<void>(() => {}) } : {}
+      );
+      clients.push(c);
+      return c as never;
+    });
+
+    const conn = new AccountConnection("test-account", makeAccountConfig());
+    const connecting = conn.connect();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(clients[0].close).toHaveBeenCalled();
+    expect(conn.getStatus().kind).toBe("reconnecting");
+    expect(conn.getLastErrorReason()).toBe("connection timed out");
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await connecting;
+    expect(conn.getStatus().kind).toBe("connected");
+    expect(clients.length).toBe(2);
+  });
+
+  it("reconnect loop survives an unexpected throw and keeps retrying", async () => {
+    const { ImapFlow } = await import("imapflow");
+    const MockImapFlow = vi.mocked(ImapFlow);
+    let built = 0;
+    MockImapFlow.mockImplementation(function () {
+      built++;
+      if (built === 2) throw new Error("constructor exploded");
+      return makeMockClient() as never;
+    });
+
+    const conn = new AccountConnection("test-account", makeAccountConfig());
+    await conn.connect();
+    const status = conn.getStatus();
+    if (status.kind !== "connected") throw new Error("expected connected");
+    status.client.emit("close");
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(built).toBe(3);
+    expect(conn.getStatus().kind).toBe("connected");
+  });
+
+  it("heartbeat NOOP failure drops the connection and reconnects", async () => {
+    const { ImapFlow } = await import("imapflow");
+    const MockImapFlow = vi.mocked(ImapFlow);
+    const clients: Array<ReturnType<typeof makeMockClient> & { noop: ReturnType<typeof vi.fn> }> =
+      [];
+    MockImapFlow.mockImplementation(function () {
+      const first = clients.length === 0;
+      const c = Object.assign(makeMockClient(), {
+        // First client: zombie — NOOP never answered. Later clients healthy.
+        noop: vi.fn().mockImplementation(() => (first ? new Promise(() => {}) : Promise.resolve())),
+      });
+      clients.push(c);
+      return c as never;
+    });
+
+    const conn = new AccountConnection("test-account", makeAccountConfig());
+    await conn.connect();
+
+    await vi.advanceTimersByTimeAsync(45_000); // heartbeat fires
+    expect(clients[0].noop).toHaveBeenCalledTimes(1);
+    expect(conn.getStatus().kind).toBe("connected");
+
+    await vi.advanceTimersByTimeAsync(30_000); // NOOP timeout
+    expect(clients[0].close).toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const status = conn.getStatus();
+    expect(status.kind).toBe("connected");
+    if (status.kind === "connected") expect(status.client).toBe(clients[1]);
+
+    // Healthy client keeps getting heartbeats and stays connected.
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(clients[1].noop.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(conn.getStatus().kind).toBe("connected");
+    await conn.gracefulClose();
+  });
+
+  it("getStatus() self-heals a connected-but-unusable client", async () => {
+    const conn = new AccountConnection("test-account", makeAccountConfig());
+    await conn.connect();
+    const status = conn.getStatus();
+    if (status.kind !== "connected") throw new Error("expected connected");
+    (status.client as unknown as { usable: boolean }).usable = false;
+
+    expect(conn.getStatus().kind).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(conn.getStatus().kind).toBe("connected");
+  });
+
+  it("forceReconnect() recovers a suspended account", async () => {
+    const { ImapFlow } = await import("imapflow");
+    const MockImapFlow = vi.mocked(ImapFlow);
+    let built = 0;
+    MockImapFlow.mockImplementation(function () {
+      built++;
+      return makeMockClient(
+        built === 1
+          ? {
+              connect: () =>
+                Promise.reject(
+                  Object.assign(new Error("bad auth"), { authenticationFailed: true })
+                ),
+            }
+          : {}
+      ) as never;
+    });
+
+    const conn = new AccountConnection("test-account", makeAccountConfig());
+    await conn.connect();
+    expect(conn.getStatus().kind).toBe("suspended");
+    expect(conn.getLastErrorReason()).toMatch(/Authentication failed/);
+
+    const status = await conn.forceReconnect();
+    expect(status.kind).toBe("connected");
+    expect(conn.getLastErrorReason()).toBeNull();
+  });
+
+  it("forceReconnect() supersedes a stalled reconnect loop", async () => {
+    const { ImapFlow } = await import("imapflow");
+    const MockImapFlow = vi.mocked(ImapFlow);
+    let built = 0;
+    MockImapFlow.mockImplementation(function () {
+      built++;
+      // Clients 2..: fail transiently until the manual reconnect (client 5+).
+      return makeMockClient(
+        built >= 2 && built < 5
+          ? { connect: () => Promise.reject(Object.assign(new Error("x"), { code: "ENOTFOUND" })) }
+          : {}
+      ) as never;
+    });
+
+    const conn = new AccountConnection("test-account", makeAccountConfig());
+    await conn.connect();
+    const first = conn.getStatus();
+    if (first.kind !== "connected") throw new Error("expected connected");
+    first.client.emit("close");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(conn.getStatus().kind).toBe("reconnecting");
+    expect(conn.getLastErrorReason()).toBe("DNS lookup failed");
+
+    built = 4; // next client built connects
+    const status = await conn.forceReconnect();
+    expect(status.kind).toBe("connected");
+    const builtAfter = built;
+    // The superseded loop must not keep building clients.
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(built).toBe(builtAfter);
+    expect(conn.getStatus().kind).toBe("connected");
+  });
 });

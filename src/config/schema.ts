@@ -33,6 +33,15 @@ export const AccountSchema = z.object({
 
 export const AppConfigSchema = z.object({
   accounts: z.array(AccountSchema).min(1, "at least one account is required"),
+  // The only directory download_attachment may write to (save_path). When
+  // omitted, saving to disk is disabled and attachments are returned inline.
+  attachments_dir: z
+    .string()
+    .min(1)
+    .refine((p) => p === "~" || p.startsWith("~/") || p.startsWith("/"), {
+      message: "attachments_dir must be an absolute path or start with ~/",
+    })
+    .optional(),
   polling: z
     .object({
       interval_seconds: z.number().int().positive().optional(),

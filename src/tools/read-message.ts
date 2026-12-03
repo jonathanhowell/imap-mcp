@@ -1,13 +1,15 @@
-import { Readable } from "stream";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ConnectionManager } from "../connections/index.js";
-import { parseBodyStructure, extractBody } from "../services/body-service.js";
+import { parseBodyStructure, loadBody } from "../services/body-service.js";
 import type { BodyFormat } from "../services/body-service.js";
 import type { MessageBody, ToolResult } from "../types.js";
 
 export const READ_MESSAGE_TOOL: Tool = {
   name: "read_message",
-  description: "Fetch a full email message by account name and UID, with configurable body format",
+  description:
+    "Fetch a full email message by account name and UID, with configurable body format. " +
+    "Each message also carries links: [{ text, url }] taken from its HTML part (deduplicated, document order). " +
+    "url is the real href verbatim — compare it with the anchor text to spot disguised or phishing links; it is never followed or resolved",
   inputSchema: {
     type: "object",
     properties: {
@@ -27,7 +29,9 @@ export const READ_MESSAGE_TOOL: Tool = {
         type: "string",
         enum: ["full", "clean", "truncated"],
         description:
-          "Body format: full (raw text), clean (reply-chain stripped), truncated (max_chars chars)",
+          "Body format. clean (default): decoded text with quoted reply chains stripped. " +
+          "truncated: decoded text, first max_chars characters, reply chains kept. " +
+          "full: the raw message source — all headers and every MIME part undecoded (capped at 1 MB; source_truncated: true when cut).",
       },
       max_chars: {
         type: "number",
@@ -81,20 +85,7 @@ export async function handleReadMessage(
       meta.bodyStructure ?? { type: "text/plain" }
     );
 
-    // Use client.download() which automatically decodes Content-Transfer-Encoding
-    // (base64, quoted-printable, etc.) — fetchOne bodyParts returns raw encoded bytes
-    const partId = textPartId ?? htmlPartId;
-    const isHtml = textPartId === null && htmlPartId !== null;
-    let bodyText = "";
-
-    if (partId !== null) {
-      const { content } = await client.download(String(uid), partId, { uid: true });
-      const chunks: Buffer[] = [];
-      for await (const chunk of content as Readable) {
-        chunks.push(chunk as Buffer);
-      }
-      bodyText = extractBody(Buffer.concat(chunks).toString("utf-8"), isHtml, format, max_chars);
-    }
+    const loaded = await loadBody(client, uid, { textPartId, htmlPartId }, format, max_chars);
 
     const envelope = meta.envelope ?? {};
     const from =
@@ -109,7 +100,7 @@ export async function handleReadMessage(
       from,
       subject,
       date,
-      body: bodyText,
+      ...loaded,
       attachments,
       keywords: [...(meta.flags ?? new Set<string>())].filter((f) => !f.startsWith("\\")),
     };

@@ -1,4 +1,7 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "stream";
 import { handleDownloadAttachment } from "../../src/tools/download-attachment.js";
 import type { ConnectionManager } from "../../src/connections/index.js";
@@ -252,5 +255,100 @@ describe("download_attachment", () => {
       // download must NOT have been called
       expect(client.download).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("download_attachment save_path", () => {
+  let base: string;
+  let root: string;
+  beforeEach(async () => {
+    base = await realpath(await mkdtemp(join(tmpdir(), "imap-mcp-att-")));
+    root = join(base, "attachments");
+  });
+  afterEach(async () => {
+    await rm(base, { recursive: true, force: true });
+  });
+
+  const bytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x10]);
+  async function run(save_path: string, filename = "report.docx", dir: string | undefined = root) {
+    const result = await handleDownloadAttachment(
+      { account: "test", uid: 42, part_id: "2", save_path },
+      makeMockManager({
+        meta: { filename, contentType: "application/octet-stream", expectedSize: 999 },
+        content: Readable.from([bytes]),
+      }),
+      dir
+    );
+    return { result, text: result.content[0].text };
+  }
+
+  it("writes decoded bytes inside attachments_dir and returns saved_to instead of content", async () => {
+    const { result, text } = await run("out.docx");
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(text)).toEqual({
+      filename: "report.docx",
+      mime_type: "application/octet-stream",
+      size: bytes.length,
+      saved_to: join(root, "out.docx"),
+    });
+    expect((await readFile(join(root, "out.docx"))).equals(bytes)).toBe(true);
+  });
+
+  it("'.' and a trailing-slash subfolder save under the attachment filename; subfolders are created", async () => {
+    expect(JSON.parse((await run(".")).text).saved_to).toBe(join(root, "report.docx"));
+    expect(JSON.parse((await run("a/b/")).text).saved_to).toBe(join(root, "a", "b", "report.docx"));
+  });
+
+  it("accepts an absolute path only when it is inside attachments_dir", async () => {
+    expect((await run(join(root, "abs.bin"))).result.isError).toBe(false);
+    const outside = await run(join(base, "outside.bin"));
+    expect(outside.result.isError).toBe(true);
+    expect(outside.text).toContain("inside the attachments directory");
+    await expect(stat(join(base, "outside.bin"))).rejects.toThrow();
+  });
+
+  it("rejects ../ traversal and sibling-prefix directories", async () => {
+    for (const p of ["../escape.bin", "a/../../escape.bin", "../attachments-evil/x.bin"]) {
+      const { result, text } = await run(p);
+      expect(result.isError).toBe(true);
+      expect(text).toContain("inside the attachments directory");
+    }
+    await expect(stat(join(base, "escape.bin"))).rejects.toThrow();
+  });
+
+  it("rejects a symlink inside attachments_dir that points outside it", async () => {
+    await mkdir(root, { recursive: true });
+    const elsewhere = join(base, "elsewhere");
+    await mkdir(elsewhere);
+    await symlink(elsewhere, join(root, "link"));
+    const { result } = await run("link/new/pwn.bin");
+    expect(result.isError).toBe(true);
+    await expect(stat(join(elsewhere, "new"))).rejects.toThrow();
+  });
+
+  it("a hostile attachment filename cannot escape the directory", async () => {
+    const { text } = await run(".", "../../../evil.sh");
+    expect(JSON.parse(text).saved_to).toBe(join(root, "evil.sh"));
+  });
+
+  it("never overwrites an existing file", async () => {
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "keep.txt"), "original");
+    const { result, text } = await run("keep.txt");
+    expect(result.isError).toBe(true);
+    expect(text).toContain("already exists");
+    expect(await readFile(join(root, "keep.txt"), "utf-8")).toBe("original");
+  });
+
+  it("is disabled when attachments_dir is not configured", async () => {
+    const result = await handleDownloadAttachment(
+      { account: "test", uid: 42, part_id: "2", save_path: "x.bin" },
+      makeMockManager({
+        meta: { filename: "x.bin", contentType: "text/plain", expectedSize: 1 },
+        content: Readable.from([bytes]),
+      })
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("attachments_dir");
   });
 });

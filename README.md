@@ -63,6 +63,14 @@ The config file is YAML. Default location: `~/.config/imap-mcp/config.yaml`. Ove
 | `password`     | string | yes      | —       | Use `$ENV_VAR_NAME` to read from environment variable         |
 | `display_name` | string | no       | —       | Human-readable label shown in `list_accounts` responses       |
 
+### `attachments_dir` (optional)
+
+```yaml
+attachments_dir: ~/Downloads/imap-mcp
+```
+
+The only directory `download_attachment` may write to when called with `save_path`. Absolute path or `~/...`; created on first use. When omitted, saving to disk is disabled and attachments are only returned inline as base64.
+
 ### `polling` (optional)
 
 | Field              | Type   | Required | Default | Description                                     |
@@ -128,9 +136,14 @@ All tools are available via MCP. `account` parameters accept the `name` field fr
 
 ### `list_accounts`
 
-Returns all configured accounts. No parameters.
+Returns all configured accounts with connection health. No parameters.
 
-**Response:** Array of `{ account, email, display_name? }` objects.
+**Response:** Array of `{ account, email, display_name?, status, last_error, last_error_at, last_connected_at }`. `status` is `connecting`, `connected`, `reconnecting`, or `suspended`. Reconnecting accounts also carry `attempt` and `next_retry_at`.
+
+- `reconnecting` — a transient failure (network, DNS, timeout); the server retries forever with capped backoff. `last_error` is a stock description such as `DNS lookup failed` or `connection timed out`.
+- `suspended` — a fatal failure (bad credentials, TLS); no automatic retry. Fix the cause, then call `reconnect_account` or restart the server.
+
+`last_error` is always a stock string — raw server error text is never returned.
 
 ---
 
@@ -169,9 +182,11 @@ Returns all configured accounts. No parameters.
 | --------- | ----------------- | -------- | --------------------------------------------------------------- |
 | `account` | string            | yes      | Account name                                                    |
 | `uid`     | number            | yes      | Message UID                                                     |
-| `format`  | `clean`\|`full`   | no       | `clean` strips reply chains (default). `full` returns raw body. |
+| `format`  | `clean`\|`full`\|`truncated` | no | `clean` (default): decoded text, reply chains stripped. `truncated`: decoded text, first `max_chars` characters. `full`: raw message source — all headers and every MIME part undecoded, capped at 1 MB (`source_truncated: true` when cut). |
 
-**Response:** Full message with headers, body, and `attachments[]` metadata. Inline `text/calendar` parts (calendar invites) are automatically surfaced as attachments with a default filename of `invite.ics`, even when they lack an explicit attachment disposition.
+**Response:** Full message with headers, `body`, `links[]`, and `attachments[]` metadata. Inline `text/calendar` parts (calendar invites) are automatically surfaced as attachments with a default filename of `invite.ics`, even when they lack an explicit attachment disposition.
+
+`links` is `[{ text, url }]` from the message's `text/html` part — deduplicated, in document order, `[]` when there is no HTML part. It is populated even when `body` comes from the `text/plain` alternative. `url` is the href verbatim: never followed, resolved, or unwrapped from tracking redirects, so a link whose anchor text shows a different destination is visible as such.
 
 ---
 
@@ -187,7 +202,7 @@ Fetch multiple messages in a single call. All UIDs must belong to the same accou
 | `format`    | `clean`\|`full`\|`truncated`      | no       | Body format (default: `clean`)                                      |
 | `max_chars` | number                            | no       | Max body characters when `format` is `truncated` (default: `2000`) |
 
-**Response:** Array of message objects in the same order as `uids`. Each item includes headers, body, `attachments[]` metadata, and a `uid` field.
+**Response:** Array of message objects in the same order as `uids`. Each item includes headers, `body`, `links[]` (as in `read_message`), `attachments[]` metadata, and a `uid` field.
 
 ---
 
@@ -204,14 +219,16 @@ Fetch multiple messages in a single call. All UIDs must belong to the same accou
 | `unread`           | boolean  | no       | `true` = unread only, `false` = read only                                            |
 | `folder`           | string   | no       | Folder to search (default: `INBOX`). Use `all` to search every folder sequentially. |
 | `max_results`      | number   | no       | Max results to return (server cap: 200)                                              |
-| `exclude_keywords` | string[] | no       | Exclude messages that have **any** of these custom IMAP keywords set (e.g. `["ClaudeProcessed", "ClaudeReplied"]`). First keyword filtered server-side; additional keywords filtered in memory. |
-| `include_keywords` | string[] | no       | Return only messages that have **at least one** of these custom IMAP keywords set (OR semantics). Single keyword uses server-side KEYWORD filter; multiple uses IMAP OR. |
+| `exclude_keywords` | string[] | no       | Exclude messages that have **any** of these custom IMAP keywords set (e.g. `["ClaudeProcessed", "ClaudeReplied"]`). Case-insensitive. |
+| `include_keywords` | string[] | no       | Return only messages that have **at least one** of these custom IMAP keywords set (OR semantics). Case-insensitive. |
 
 **Response (single account):** Flat array of `SearchResultItem[]` — each item includes `uid`, `from`, `to[]`, `cc[]`, `subject`, `date`, `unread`, `folder`, and `keywords[]`.
 
 **Response (all accounts):** `{ results: MultiAccountSearchResultItem[], errors?: Record<string, string> }`.
 
 **Note:** `folder='all'` searches every folder sequentially and can be slow on large mailboxes.
+
+**Keyword filters** are applied by the server process against each message's flags, not with IMAP `SEARCH KEYWORD` — some providers (iCloud among them) do not match custom keywords in `SEARCH`. A keyword-filtered search therefore fetches flags for every message matching the other criteria; add `since` to keep it fast on large folders. `max_results` counts matching messages only.
 
 ---
 
@@ -224,12 +241,30 @@ Fetch multiple messages in a single call. All UIDs must belong to the same accou
 | `part_id`  | string | no       | MIME part identifier (e.g. `2`, `2.1`). Faster when known.                    |
 | `filename` | string | no       | Attachment filename. Used to look up the part ID when `part_id` is not known. |
 | `folder`   | string | no       | Folder containing the message (default: `INBOX`)                              |
+| `save_path` | string | no      | Save the decoded attachment to this path (relative to `attachments_dir`) instead of returning base64 |
 
 At least one of `part_id` or `filename` must be provided. When both are given, `part_id` takes precedence. Filename matching is case-insensitive.
 
-**Response:** `{ filename, mimeType, size, data }` where `data` is base64-encoded.
+**Response:** `{ filename, mime_type, size, content }` where `content` is base64-encoded.
+
+**Saving to disk:** set `attachments_dir` in the config, then pass `save_path` to write the decoded bytes to disk and get `{ filename, mime_type, size, saved_to }` back instead of `content` — this keeps the file out of the model's context. `save_path` is relative to `attachments_dir` and cannot leave it (`../`, absolute paths elsewhere, and symlinks pointing outside are rejected): `.` saves under the attachment's own filename, `invoices/` saves under that name in a subfolder, `invoices/march.pdf` sets the file name. Subfolders are created. An existing file is never overwritten — the call fails instead. Without `attachments_dir`, `save_path` is refused.
 
 **Calendar invites:** Inline `text/calendar` parts are surfaced as attachments (typically named `invite.ics`). Use `download_attachment` with the `part_id` from the message's `attachments[]` to retrieve the ICS data.
+
+---
+
+### `flag_message` / `unflag_message`
+
+| Parameter | Type   | Required | Description                                      |
+| --------- | ------ | -------- | ------------------------------------------------ |
+| `account` | string | yes      | Account name                                     |
+| `uid`     | number | yes      | Message UID                                      |
+| `keyword` | string | yes      | Custom IMAP keyword to set or clear (e.g. `ClaudeProcessed`) |
+| `folder`  | string | no       | Folder containing the message (default: `INBOX`) |
+
+Set (`flag_message`) or clear (`unflag_message`) a custom IMAP keyword on a message, so an agent can track what it has already handled. Keywords appear in the `keywords[]` array of message results and can be filtered with `include_keywords` / `exclude_keywords`.
+
+**Response:** `{ success, account, uid, keyword }`.
 
 ---
 
@@ -241,7 +276,21 @@ At least one of `part_id` or `filename` must be provided. When both are given, `
 | `account`          | string   | no       | Account name. Omit to query all accounts.                                                    |
 | `exclude_keywords` | string[] | no       | Exclude messages that have **any** of these custom IMAP keywords set (e.g. `["ClaudeProcessed"]`). Filters cached results in memory. |
 
-**Response:** `{ results: MultiAccountMessageHeader[], errors?: Record<string, string> }`. The server polls in the background at the configured interval; this tool reads from the cache, not live IMAP. Each result includes `uid`, `from`, `subject`, `date`, `unread`, `folder`, `account`, and `keywords[]`.
+**Response:** `{ cache_state, results, errors?, freshness, stale }`. The server polls in the background at the configured interval; this tool reads from the cache, not live IMAP. Each result includes `uid`, `from`, `subject`, `date`, `unread`, `folder`, `account`, and `keywords[]`.
+
+`cache_state` is `"cold"` when any account in scope has not completed its first poll — `results` is then incomplete, and an empty list does **not** mean no new mail. A call on a cold cache waits up to 15 s for the first poll before answering.
+
+`freshness[account]` is `{ last_polled_at, cache_age_seconds, cache_state, stale, poller_error }`. `stale` is `true` when the last successful poll is older than 3× the polling interval; `poller_error` says why (e.g. `poll timed out`). Top-level `stale` is `true` when any account in scope is stale. When stale, use `search_messages` for a live result or `reconnect_account` to recover.
+
+---
+
+### `reconnect_account`
+
+| Parameter | Type   | Required | Description              |
+| --------- | ------ | -------- | ------------------------ |
+| `account` | string | yes      | Account name from config |
+
+Drops the account's IMAP connection and reconnects immediately, from any state (including `suspended` and a stuck `reconnecting`). Returns the account's `list_accounts` entry after the first attempt; if that attempt fails transiently, retries continue in the background.
 
 ## Example Agent Prompts
 
@@ -272,6 +321,20 @@ Verify the username and password are correct. Some providers require app-specifi
 ### Outlook / Microsoft accounts not working
 
 Microsoft deprecated Basic Auth for IMAP in October 2022. Microsoft 365, Outlook.com, and Hotmail accounts require OAuth2, which this server does not support. This is a Microsoft platform limitation that cannot be worked around with configuration changes.
+
+### `get_new_mail` returns nothing, or looks out of date
+
+Check the response before trusting an empty `results`:
+
+- `cache_state: "cold"` — at least one account has not finished its first poll. Retry in a few seconds or use `search_messages`.
+- `stale: true` — an account has not been polled successfully for more than 3× the polling interval. `freshness[account].poller_error` says why.
+- `errors[account]` — the account is reconnecting or suspended.
+
+`list_accounts` shows each account's connection state. `reconnect_account` forces an immediate reconnect, including for a `suspended` account. Poller and connection failures are logged to stderr.
+
+### `save_path` is refused by `download_attachment`
+
+Saving to disk is off until `attachments_dir` is set in the config. Paths must stay inside that directory, and existing files are never overwritten.
 
 ### Server crashes on startup
 

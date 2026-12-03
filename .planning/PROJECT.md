@@ -3,7 +3,7 @@
 ## Current State
 
 **Shipped:** v0.2 Agent UX (2026-06-08)
-**Active:** v0.3 Reliability & Cache Rethink (started 2026-06-08) — Phase 12 (Connection Resilience Foundation) implementation complete (2026-06-11) + Phase 13 (Health Surface + Cache Improvements) complete (2026-06-13). Phase 14 (Manual Recovery Tool) next.
+**Active:** v0.3 Reliability & Cache Rethink (started 2026-06-08) — Phase 12 (Connection Resilience Foundation) implementation complete (2026-06-11) + Phase 13 (Health Surface + Cache Improvements) complete (2026-06-13). Phase 14 scope (`reconnect_account`) delivered 2026-12-03 as part of the 0.3.0 field-report fixes, outside the phase workflow.
 
 Production-ready MCP server wrapping IMAP email providers. Agents get structured, normalized access across multiple accounts with the context they need to act without extra round-trips. v0.2 added rich message metadata (to/cc, display names, custom keywords), batch reads, body search, and a keyword-tagging system for tracking which messages an agent has already processed.
 
@@ -25,7 +25,7 @@ Production-ready MCP server wrapping IMAP email providers. Agents get structured
 
 ## What This Is
 
-An MCP server that wraps IMAP email providers, giving AI agents structured access to email across multiple accounts. Twelve MCP tools cover folder navigation, paginated message listing, batch and single-message reads, header + body search, attachment inspection/download (by `part_id` or `filename`), background new-mail detection, and custom-keyword tagging (set/clear/filter) so agents can mark messages as processed. Read-mostly with limited write surface (custom IMAP keywords only); inline `text/calendar` MIME parts surface as downloadable attachments. Sending, replies, and message moves remain planned for v0.3+.
+An MCP server that wraps IMAP email providers, giving AI agents structured access to email across multiple accounts. Thirteen MCP tools cover folder navigation, paginated message listing, batch and single-message reads, header + body search, attachment inspection/download (by `part_id` or `filename`), background new-mail detection, and custom-keyword tagging (set/clear/filter) so agents can mark messages as processed. Read-mostly with limited write surface (custom IMAP keywords only); inline `text/calendar` MIME parts surface as downloadable attachments. Sending, replies, and message moves remain planned for v0.3+.
 
 ## Core Value
 
@@ -53,10 +53,16 @@ An agent can reliably read, search, monitor, and tag email across multiple accou
 - ✓ Agents can query per-account health via `list_accounts` (status, `last_connected_at`, `last_error`, `last_error_at`, reconnecting `attempt`/`next_retry_at`); V5 ASVS-safe — raw `err.message` never echoed — v0.3 Phase 13
 - ✓ `get_new_mail` surfaces per-account cache freshness (`last_polled_at`, `cache_age_seconds`) and three stock-string error modes distinguishing cold-cache from reconnecting from suspended (no global cache-readiness gate) — v0.3 Phase 13
 
+- ✓ Manual recovery: `reconnect_account` MCP tool forces a reconnect from any state (including `suspended`) — v0.3 (0.3.0)
+- ✓ Connections stay alive and self-heal: NOOP heartbeat, bounded `connect()`, reconnect loop that cannot exit non-terminally — v0.3 (0.3.0)
+- ✓ Poller cannot be frozen by one hung account (per-account timeout, concurrent polls, fast retry); `get_new_mail` reports `cache_state`, `stale`, `poller_error` and waits briefly on a cold cache — v0.3 (0.3.0)
+- ✓ Keyword filters work on every provider (client-side against fetched flags) — v0.3 (0.3.0)
+- ✓ `read_message[s]` return `links[]` from the HTML part; `format: "full"` returns raw source — v0.3 (0.3.0)
+- ✓ `download_attachment` can save to disk, confined to config `attachments_dir` — v0.3 (0.3.0)
+
 ### Active
 
-**v0.3 milestone scope:**
-- [ ] Manual recovery: `reconnect_account` MCP tool wrapping Phase 12 state machine — v0.3 Phase 14
+**v0.3 milestone scope:** complete — pending milestone close-out.
 
 **Deferred to later milestones:**
 - [ ] Agent can mark messages as read/unread (standard `\Seen` flag)
@@ -76,8 +82,8 @@ An agent can reliably read, search, monitor, and tag email across multiple accou
 
 Shipped v0.2 adds ~2,700 LOC of TypeScript on top of v0.1's ~4,700 (totals ≈7,400 in `src/`) across 12 plans in 6 phases over 17 days.
 Tech stack: Node.js ESM, TypeScript strict, `imapflow`, `@modelcontextprotocol/sdk`, Zod, Vitest.
-Twelve MCP tools (was seven in v0.1). Test suite green; v0.2 added ~7 new keyword tests plus full coverage for batch reads, body search, and filename attachments.
-Outlook/Microsoft Basic Auth deprecation still relevant — documented in README. Background polling default 3 min (configurable); poller cache now stores per-message custom IMAP keywords so server-side `NOT KEYWORD` filtering and in-memory fallback both work against fresh state.
+Thirteen MCP tools (was seven in v0.1). Test suite green; v0.2 added ~7 new keyword tests plus full coverage for batch reads, body search, and filename attachments.
+Outlook/Microsoft Basic Auth deprecation still relevant — documented in README. Background polling default 3 min (configurable); poller cache stores per-message custom IMAP keywords; keyword filters are applied in memory.
 
 ## Constraints
 
@@ -104,7 +110,11 @@ Outlook/Microsoft Basic Auth deprecation still relevant — documented in README
 | Body search uses imapflow native `{ body: "text" }` (server-side) | Avoids client-side body scanning over potentially huge mailboxes | ✓ Good — performant on test accounts |
 | Custom IMAP keywords (e.g. `ClaudeProcessed`) for "agent has handled this" | Persists across sessions on the IMAP server itself — no local state required | ✓ Good — supported by Gmail, Fastmail, dovecot |
 | `PERMANENTFLAGS \*` warning (no hard fail) when server rejects custom keywords | Users on legacy servers (some Exchange) still get the tool; warning prevents silent loss | ✓ Good — KFLAG-04 satisfied |
-| Server-side `NOT KEYWORD` for first exclusion + in-memory filter for additional exclusions/inclusions | IMAP search only supports one NOT KEYWORD per query; in-memory fallback keeps array semantics | ✓ Good — array params in `exclude_keywords`/`include_keywords` |
+| Keyword filters applied client-side against fetched FLAGS; no `SEARCH KEYWORD`/`UNKEYWORD` sent (0.3.0 — supersedes server-side `NOT KEYWORD`) | iCloud matches nothing for custom keywords in SEARCH, and imapflow drops the term on read-only mailboxes with empty PERMANENTFLAGS | ✓ Good — correct on all tested providers; costs one flags fetch per keyword search |
+| NOOP heartbeat every 45s on each connection (0.3.0) | imapflow only auto-IDLEs with a mailbox selected, so idle connections hit `socketTimeout` every 90s and flapped | ✓ Good — live soak held 3 accounts with no reconnects |
+| `list_accounts.last_error` for `reconnecting` is a stock `transientReason()` string (0.3.0 — supersedes hardcoded `null`) | Agents need to tell DNS failure from timeout; stock strings keyed on `err.code` keep the V5 ASVS guarantee | ✓ Good |
+| `format: "full"` returns raw RFC 822 source, capped at 1 MB (0.3.0) | Previously identical to `clean` for most mail | ✓ Good |
+| Attachment saves confined to config `attachments_dir`; never overwrite (0.3.0) | Attachment bytes and agent-chosen paths are both untrusted | ✓ Good |
 | Case-insensitive keyword comparison in poller cache | Some IMAP servers normalize keyword case; agent-facing API should be tolerant | ✓ Good — Phase 11 |
 | Poller cache stores per-message custom keywords (filtered from flags Set, excluding `\`-prefixed system flags) | Allows `get_new_mail` to filter by keyword without re-fetching | ✓ Good — Phase 11; `Poller.removeKeyword` keeps cache fresh for `unflag_message` (Phase 11.1) |
 | `download_attachment(filename)` releases the `bodyStructure` lock before nested call | Avoids the nested-lock pitfall in imapflow's mailbox lock model | ✓ Good — Phase 10 |
@@ -151,4 +161,4 @@ Outlook/Microsoft began deprecating Basic Auth for IMAP — documented in README
 </details>
 
 ---
-*Last updated: 2026-06-13 — Phase 13 (Health Surface + Cache Improvements) complete*
+*Last updated: 2026-12-03 — 0.3.0 field-report fixes (keyword filters, connection/poller resilience, cold cache, links, attachment save)*

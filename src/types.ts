@@ -62,12 +62,25 @@ export interface AttachmentMeta {
 /**
  * Full message body returned by read_message.
  */
+/**
+ * A hyperlink from a message's text/html part. `url` is the href verbatim —
+ * never followed, resolved, or unwrapped from tracking redirects.
+ */
+export interface LinkRef {
+  text: string;
+  url: string;
+}
+
 export interface MessageBody {
   uid: number;
   from: string;
   subject: string;
   date: string;
   body: string;
+  /** Links of the text/html part, deduplicated, in document order. [] when there is no HTML part. */
+  links: LinkRef[];
+  /** True only when format is "full" and the raw source was cut at the size cap. */
+  source_truncated?: true;
   attachments: AttachmentMeta[];
   keywords: string[]; // Custom IMAP keywords set on the message (e.g. ClaudeProcessed)
 }
@@ -81,6 +94,17 @@ export interface AttachmentDownload {
   mime_type: string;
   size: number;
   content: string;
+}
+
+/**
+ * download_attachment result when `save_path` is given: the decoded bytes are
+ * on disk at `saved_to` and are NOT returned inline. `size` is bytes written.
+ */
+export interface AttachmentSaved {
+  filename: string;
+  mime_type: string;
+  size: number;
+  saved_to: string;
 }
 
 /**
@@ -137,6 +161,17 @@ export interface MultiAccountResult<T> {
 export interface AccountFreshness {
   last_polled_at: string | null;
   cache_age_seconds: number | null;
+  /** "cold" until this account's first successful poll — its results are absent, not empty. */
+  cache_state: "cold" | "warm";
+  /**
+   * True when the last successful poll is older than 3× the poll interval (or
+   * the account has never been polled and the poller has been up that long).
+   * Cached results for a stale account may be missing recent mail — fall back
+   * to search_messages.
+   */
+  stale: boolean;
+  /** Stock description of why polling is failing/stale, or null when healthy. */
+  poller_error: string | null;
 }
 
 /**
@@ -146,4 +181,11 @@ export interface AccountFreshness {
  */
 export interface GetNewMailResult extends MultiAccountResult<MultiAccountMessageHeader> {
   freshness: Record<string, AccountFreshness>;
+  /**
+   * "cold" when ANY account in scope has never been polled — `results` is
+   * incomplete and an empty array does NOT mean "no new mail". Always present.
+   */
+  cache_state: "cold" | "warm";
+  /** True when ANY account in scope is stale. Always present. */
+  stale: boolean;
 }

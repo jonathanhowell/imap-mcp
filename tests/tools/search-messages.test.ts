@@ -448,7 +448,7 @@ describe("search_messages", () => {
   });
 
   describe("exclude_keywords filtering (KFLAG-02)", () => {
-    it("passes first keyword as unKeyword criteria when exclude_keywords is set", async () => {
+    it("never sends unKeyword to the server (iCloud ignores custom keywords in SEARCH)", async () => {
       const client = makeMockClient();
       const manager = makeManager(client);
 
@@ -458,10 +458,8 @@ describe("search_messages", () => {
       );
 
       const mockSearch = client.search as ReturnType<typeof vi.fn>;
-      expect(mockSearch).toHaveBeenCalledWith(
-        expect.objectContaining({ unKeyword: "ClaudeProcessed" }),
-        { uid: true }
-      );
+      const searchCriteria = mockSearch.mock.calls[0][0] as Record<string, unknown>;
+      expect(searchCriteria).not.toHaveProperty("unKeyword");
       expect(result.isError).toBe(false);
     });
 
@@ -476,24 +474,42 @@ describe("search_messages", () => {
       expect(searchCriteria).not.toHaveProperty("unKeyword");
     });
 
-    it("passes first exclude keyword in fan-out mode", async () => {
-      const client = makeMockClient();
-      const manager: ConnectionManager = {
-        getAccountIds: vi.fn().mockReturnValue(["acct1"]),
-        getClient: vi.fn().mockReturnValue(client),
-      } as unknown as ConnectionManager;
-
-      await handleSearchMessages({ exclude_keywords: ["Processed"] }, manager);
-
-      const mockSearch = client.search as ReturnType<typeof vi.fn>;
-      expect(mockSearch).toHaveBeenCalledWith(expect.objectContaining({ unKeyword: "Processed" }), {
-        uid: true,
+    it("excludes flagged messages when the server returns every UID (iCloud behavior)", async () => {
+      const mockMessages = [
+        {
+          uid: 1,
+          envelope: { from: [{ address: "a@b.com" }], subject: "Done", to: [], cc: [] },
+          flags: new Set<string>(["\\Seen", "AgentProcessed"]),
+          internalDate: new Date("2024-01-01"),
+        },
+        {
+          uid: 2,
+          envelope: { from: [{ address: "b@c.com" }], subject: "New", to: [], cc: [] },
+          flags: new Set<string>(["\\Seen"]),
+          internalDate: new Date("2024-01-02"),
+        },
+      ];
+      const client = makeMockClient({
+        search: vi.fn().mockResolvedValue([1, 2]),
+        fetchAll: vi
+          .fn()
+          .mockImplementation((uids: number[]) =>
+            Promise.resolve(mockMessages.filter((m) => uids.includes(m.uid)))
+          ),
       });
+      const manager = makeManager(client);
+
+      const result = await handleSearchMessages(
+        { account: "test", exclude_keywords: ["agentprocessed"] },
+        manager
+      );
+
+      const parsed = JSON.parse(result.content[0].text) as Array<{ uid: number }>;
+      expect(parsed.map((m) => m.uid)).toEqual([2]);
     });
 
     it("post-filters additional exclude_keywords beyond the first", async () => {
-      // Server filters ClaudeProcessed (first keyword via unKeyword) — returns only uids 2, 3
-      // Post-filter should then remove uid 2 (ClaudeReplied), leaving only uid 3
+      // Client-side filter should remove uid 2 (ClaudeReplied), leaving only uid 3
       const mockMessages = [
         {
           uid: 2,
@@ -509,9 +525,12 @@ describe("search_messages", () => {
         },
       ];
       const client = makeMockClient({
-        // Simulate server-side unKeyword filtering: uid 1 (ClaudeProcessed) already excluded
         search: vi.fn().mockResolvedValue([2, 3]),
-        fetchAll: vi.fn().mockResolvedValue(mockMessages),
+        fetchAll: vi
+          .fn()
+          .mockImplementation((uids: number[]) =>
+            Promise.resolve(mockMessages.filter((m) => uids.includes(m.uid)))
+          ),
       });
       const manager = makeManager(client);
 
@@ -529,23 +548,7 @@ describe("search_messages", () => {
   });
 
   describe("include_keywords filtering (KFLAG-02)", () => {
-    it("passes single include keyword as criteria.keyword", async () => {
-      const client = makeMockClient();
-      const manager = makeManager(client);
-
-      await handleSearchMessages(
-        { account: "test", include_keywords: ["ClaudeNeedsFollowup"] },
-        manager
-      );
-
-      const mockSearch = client.search as ReturnType<typeof vi.fn>;
-      expect(mockSearch).toHaveBeenCalledWith(
-        expect.objectContaining({ keyword: "ClaudeNeedsFollowup" }),
-        { uid: true }
-      );
-    });
-
-    it("passes multiple include keywords as criteria.or array", async () => {
+    it("never sends keyword or or to the server", async () => {
       const client = makeMockClient();
       const manager = makeManager(client);
 
@@ -556,11 +559,35 @@ describe("search_messages", () => {
 
       const mockSearch = client.search as ReturnType<typeof vi.fn>;
       const searchCriteria = mockSearch.mock.calls[0][0] as Record<string, unknown>;
-      expect(searchCriteria).toHaveProperty("or");
-      expect(searchCriteria.or).toEqual([
-        { keyword: "ClaudeNeedsFollowup" },
-        { keyword: "ClaudeDeferred" },
-      ]);
+      expect(searchCriteria).not.toHaveProperty("keyword");
+      expect(searchCriteria).not.toHaveProperty("or");
+    });
+
+    it("applies max_results after keyword filtering, not before", async () => {
+      // 100 messages; only the last 3 carry the keyword. Paging first would return [].
+      const all = Array.from({ length: 100 }, (_, i) => ({
+        uid: i + 1,
+        envelope: { from: [{ address: "a@b.com" }], subject: `m${i + 1}`, to: [], cc: [] },
+        flags: new Set<string>(i >= 97 ? ["AgentProcessed"] : []),
+        internalDate: new Date("2024-01-01"),
+      }));
+      const client = makeMockClient({
+        search: vi.fn().mockResolvedValue(all.map((m) => m.uid)),
+        fetchAll: vi
+          .fn()
+          .mockImplementation((uids: number[]) =>
+            Promise.resolve(all.filter((m) => uids.includes(m.uid)))
+          ),
+      });
+      const manager = makeManager(client);
+
+      const result = await handleSearchMessages(
+        { account: "test", include_keywords: ["AgentProcessed"], max_results: 2 },
+        manager
+      );
+
+      const parsed = JSON.parse(result.content[0].text) as Array<{ uid: number }>;
+      expect(parsed.map((m) => m.uid)).toEqual([98, 99]);
     });
 
     it("does not include keyword or or in criteria when include_keywords is omitted", async () => {
@@ -576,7 +603,7 @@ describe("search_messages", () => {
     });
 
     it("post-filters results to only messages matching at least one include keyword (in-memory gate)", async () => {
-      // Server may ignore criteria.keyword/or — in-memory filter is authoritative
+      // Keyword filtering is client-side only
       const mockMessages = [
         {
           uid: 1,
@@ -597,10 +624,13 @@ describe("search_messages", () => {
           internalDate: new Date("2024-01-03"),
         },
       ];
-      // Server returns all 3 (as if it ignored criteria.or)
       const client = makeMockClient({
         search: vi.fn().mockResolvedValue([1, 2, 3]),
-        fetchAll: vi.fn().mockResolvedValue(mockMessages),
+        fetchAll: vi
+          .fn()
+          .mockImplementation((uids: number[]) =>
+            Promise.resolve(mockMessages.filter((m) => uids.includes(m.uid)))
+          ),
       });
       const manager = makeManager(client);
 
