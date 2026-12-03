@@ -1,14 +1,13 @@
-import { Readable } from "stream";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ConnectionManager } from "../connections/index.js";
-import { parseBodyStructure, extractBody } from "../services/body-service.js";
-import type { BodyFormat } from "../services/body-service.js";
+import { parseBodyStructure, loadBody } from "../services/body-service.js";
+import type { BodyFormat, LoadedBody } from "../services/body-service.js";
 import type { MessageBody, ToolResult } from "../types.js";
 
 export const READ_MESSAGES_TOOL: Tool = {
   name: "read_messages",
   description:
-    "Fetch full email message bodies for multiple UIDs in a single call. All UIDs must be from the same folder (IMAP UIDs are folder-scoped). Returns one entry per UID — a MessageBody on success or { uid, error } on failure. Partial success is normal; the array always contains one entry per requested UID.",
+    "Fetch full email message bodies for multiple UIDs in a single call. All UIDs must be from the same folder (IMAP UIDs are folder-scoped). Returns one entry per UID — a MessageBody on success or { uid, error } on failure. Partial success is normal; the array always contains one entry per requested UID. Each message also carries links: [{ text, url }] taken from its HTML part (deduplicated, document order). url is the real href verbatim — compare it with the anchor text to spot disguised or phishing links; it is never followed or resolved.",
   inputSchema: {
     type: "object",
     properties: {
@@ -23,7 +22,9 @@ export const READ_MESSAGES_TOOL: Tool = {
         type: "string",
         enum: ["full", "clean", "truncated"],
         description:
-          "Body format: full (raw text), clean (reply-chain stripped), truncated (max_chars chars)",
+          "Body format. clean (default): decoded text with quoted reply chains stripped. " +
+          "truncated: decoded text, first max_chars characters, reply chains kept. " +
+          "full: the raw message source — all headers and every MIME part undecoded (capped at 1 MB; source_truncated: true when cut).",
       },
       max_chars: {
         type: "number",
@@ -106,28 +107,13 @@ export async function handleReadMessages(
         meta.bodyStructure ?? { type: "text/plain" }
       );
 
-      const partId = textPartId ?? htmlPartId;
-      const isHtml = textPartId === null && htmlPartId !== null;
-      let bodyText = "";
-
-      if (partId !== null) {
-        try {
-          const { content } = await client.download(String(uid), partId, { uid: true });
-          const chunks: Buffer[] = [];
-          for await (const chunk of content as Readable) {
-            chunks.push(chunk as Buffer);
-          }
-          bodyText = extractBody(
-            Buffer.concat(chunks).toString("utf-8"),
-            isHtml,
-            format,
-            max_chars
-          );
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          results.push({ uid, error: `download failed: ${errMsg}` });
-          continue;
-        }
+      let loaded: LoadedBody;
+      try {
+        loaded = await loadBody(client, uid, { textPartId, htmlPartId }, format, max_chars);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        results.push({ uid, error: `download failed: ${errMsg}` });
+        continue;
       }
 
       const envelope = meta.envelope ?? {};
@@ -143,7 +129,7 @@ export async function handleReadMessages(
         from,
         subject,
         date,
-        body: bodyText,
+        ...loaded,
         attachments,
         keywords: [...(meta.flags ?? new Set<string>())].filter((f) => !f.startsWith("\\")),
       });

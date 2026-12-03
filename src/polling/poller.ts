@@ -1,11 +1,19 @@
 import { ConnectionManager } from "../connections/index.js";
+import { withTimeout } from "../connections/account-connection.js";
+import { transientReason } from "../connections/error-classifier.js";
 import { searchMessages } from "../services/search-service.js";
 import { logger } from "../logger.js";
-import type {
-  AccountFreshness,
-  GetNewMailResult,
-  MultiAccountMessageHeader,
-} from "../types.js";
+import type { AccountFreshness, GetNewMailResult, MultiAccountMessageHeader } from "../types.js";
+
+// One account's poll may not run longer than this. A command on a half-dead
+// connection can stay pending indefinitely; without a cap that single await
+// froze the whole poll loop (every account) with nothing logged.
+const POLL_TIMEOUT_MS = 120_000;
+// Accounts that were skipped (not connected) or failed are retried on this
+// cadence instead of waiting a full interval.
+const RETRY_INTERVAL_MS = 30_000;
+// get_new_mail reports an account stale past this many poll intervals.
+const STALE_INTERVALS = 3;
 
 /**
  * Poller manages background IMAP polling and an in-memory cache of recent messages.
@@ -23,6 +31,13 @@ export class Poller {
   // searchMessages call would falsely advance the timestamp.
   private lastPolledAt = new Map<string, Date | null>();
   private stopped = false;
+  private startedAt = Date.now();
+  private nextFullPollAt = 0;
+  // Last poll failure per account (stock string — safe to surface). Cleared on success.
+  private lastPollError = new Map<string, { reason: string; at: Date }>();
+  private inFlight = new Map<string, Promise<void>>();
+  private retryIds = new Set<string>();
+  private staleLogged = new Set<string>();
 
   // D-15 / CONN-07: per-cycle tracking — at most one `debug` log per skipped
   // account per poll cycle. Cleared at the start of every `poll()` so the
@@ -40,6 +55,8 @@ export class Poller {
    */
   start(): void {
     this.stopped = false;
+    this.startedAt = Date.now();
+    this.nextFullPollAt = 0;
     void this.runLoop();
   }
 
@@ -58,6 +75,43 @@ export class Poller {
    */
   getLastPolledAt(accountId: string): Date | null {
     return this.lastPolledAt.get(accountId) ?? null;
+  }
+
+  /** Poll one account now (e.g. right after reconnect_account). Never throws. */
+  async pollNow(accountId: string): Promise<void> {
+    await this.pollAccountSafe(accountId);
+  }
+
+  /**
+   * Cold-start guard for get_new_mail: poll every in-scope account that is
+   * connected but has never been polled, and wait up to `maxWaitMs` for those
+   * polls. Joins a poll already in flight. Never throws; returns when the
+   * polls finish or the wait expires, whichever is first.
+   */
+  async warm(account: string | undefined, maxWaitMs: number): Promise<void> {
+    const ids = (account ? [account] : this.manager.getAccountIds()).filter((id) => {
+      if (this.lastPolledAt.get(id)) return false;
+      const status = this.manager.getStatus(id);
+      return !("error" in status) && status.kind === "connected";
+    });
+    if (ids.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(ids.map((id) => this.pollAccountSafe(id))),
+      new Promise<void>((resolve) => {
+        timer = globalThis.setTimeout(resolve, maxWaitMs);
+      }),
+    ]);
+    globalThis.clearTimeout(timer);
+  }
+
+  private staleThresholdMs(): number {
+    return STALE_INTERVALS * this.intervalSeconds * 1000;
+  }
+
+  private isStale(accountId: string, nowMs: number): boolean {
+    const last = this.lastPolledAt.get(accountId) ?? null;
+    return nowMs - (last?.getTime() ?? this.startedAt) > this.staleThresholdMs();
   }
 
   /**
@@ -104,10 +158,19 @@ export class Poller {
       // map; cache_age_seconds is server-computed using Date.now() to avoid
       // client clock skew (D-10).
       const lastPolled = this.lastPolledAt.get(id) ?? null;
+      const stale = this.isStale(id, nowMs);
+      const pollError = this.lastPollError.get(id);
       freshness[id] = {
         last_polled_at: lastPolled?.toISOString() ?? null,
         cache_age_seconds:
           lastPolled === null ? null : Math.floor((nowMs - lastPolled.getTime()) / 1000),
+        cache_state: lastPolled === null ? "cold" : "warm",
+        stale,
+        poller_error:
+          pollError?.reason ??
+          (stale
+            ? `no successful poll in over ${STALE_INTERVALS}x the poll interval (${this.intervalSeconds}s)`
+            : null),
       };
 
       // D-14: per-account error dispatch.
@@ -161,37 +224,98 @@ export class Poller {
 
     // D-08: freshness is ALWAYS present. errors is only present when non-empty
     // to keep parity with existing search-service shape (D-17).
+    const stale = Object.values(freshness).some((f) => f.stale);
+    // "cold" when ANY in-scope account has never been polled: `results` is then
+    // incomplete (possibly empty) and must not be read as "no new mail".
+    const cache_state = Object.values(freshness).some((f) => f.cache_state === "cold")
+      ? "cold"
+      : "warm";
     return Object.keys(errors).length > 0
-      ? { results, errors, freshness }
-      : { results, freshness };
+      ? { cache_state, results, errors, freshness, stale }
+      : { cache_state, results, freshness, stale };
   }
 
   private async runLoop(): Promise<void> {
-    await this.poll();
-    if (!this.stopped) {
-      globalThis.setTimeout(() => void this.runLoop(), this.intervalSeconds * 1000);
+    // The loop must reschedule no matter what poll() does — a throw here used
+    // to end polling for the life of the process.
+    if (this.stopped) return;
+    try {
+      const full = Date.now() >= this.nextFullPollAt;
+      if (full) this.nextFullPollAt = Date.now() + this.intervalSeconds * 1000;
+      await this.poll(full ? undefined : [...this.retryIds]);
+    } catch (err) {
+      logger.error(`Poller: poll cycle failed: ${String(err)}`);
     }
+    if (this.stopped) return;
+    const untilFull = Math.max(0, this.nextFullPollAt - Date.now());
+    const delay = this.retryIds.size > 0 ? Math.min(untilFull, RETRY_INTERVAL_MS) : untilFull;
+    globalThis.setTimeout(() => void this.runLoop(), Math.max(delay, 1000));
   }
 
-  private async poll(): Promise<void> {
+  private async poll(only?: string[]): Promise<void> {
     // D-15: reset the per-cycle skip tracker so each new cycle re-evaluates
     // every account (skip is NOT sticky — a recovered reconnect must be
     // polled the very next cycle).
     this.skipLoggedThisCycle.clear();
 
-    const accountIds = this.manager.getAccountIds();
-    for (const accountId of accountIds) {
-      try {
-        await this.pollAccount(accountId);
-      } catch (err) {
-        logger.error(`Poller: failed to poll account ${accountId}: ${String(err)}`);
+    // Accounts are polled concurrently so one slow/hung account cannot delay
+    // the others. pollAccountSafe never rejects.
+    const accountIds = only ?? this.manager.getAccountIds();
+    await Promise.all(accountIds.map((id) => this.pollAccountSafe(id)));
+
+    const nowMs = Date.now();
+    for (const id of this.manager.getAccountIds()) {
+      if (!this.isStale(id, nowMs)) {
+        this.staleLogged.delete(id);
+      } else if (!this.staleLogged.has(id)) {
+        this.staleLogged.add(id);
+        const last = this.lastPolledAt.get(id)?.toISOString() ?? "never";
+        logger.error(`Poller: ${id} cache is stale — last successful poll: ${last}`);
       }
     }
     // D-11: per-account stamping happens inside pollAccount() after
     // mergeIntoCache succeeds. The old global timestamp field is gone.
   }
 
-  private async pollAccount(accountId: string): Promise<void> {
+  private async pollAccountSafe(accountId: string): Promise<void> {
+    // Join a poll already running for this account rather than starting a second.
+    const running = this.inFlight.get(accountId);
+    if (running) return running;
+    const run = this.runPoll(accountId).finally(() => this.inFlight.delete(accountId));
+    this.inFlight.set(accountId, run);
+    return run;
+  }
+
+  private async runPoll(accountId: string): Promise<void> {
+    try {
+      const polled = await withTimeout(this.pollAccount(accountId), POLL_TIMEOUT_MS, "Poll");
+      if (polled) {
+        this.lastPollError.delete(accountId);
+        this.retryIds.delete(accountId);
+      } else {
+        // Skipped: retry soon unless the account is in a terminal state.
+        const status = this.manager.getStatus(accountId);
+        if ("error" in status || status.kind === "suspended") this.retryIds.delete(accountId);
+        else this.retryIds.add(accountId);
+      }
+    } catch (err) {
+      const timedOut =
+        (err as { code?: string }).code === "ETIMEDOUT" &&
+        /^Poll timed out/.test(String((err as Error).message));
+      logger.error(`Poller: failed to poll account ${accountId}: ${String(err)}`);
+      this.lastPollError.set(accountId, {
+        reason: timedOut ? "poll timed out" : `poll failed: ${transientReason(err)}`,
+        at: new Date(),
+      });
+      this.retryIds.add(accountId);
+      // A poll that hangs means the connection is dead without having closed.
+      // Drop it: pending commands reject and the reconnect loop takes over.
+      if (timedOut) this.manager.kick(accountId, "poll timed out");
+    }
+  }
+
+  /** @returns true if the account was polled, false if skipped (not connected). */
+  private async pollAccount(accountId: string): Promise<boolean> {
     // D-15 / CONN-07: skip non-connected accounts silently. Consult the
     // manager's `getStatus()` BEFORE any IMAP call so non-connected accounts
     // (connecting / reconnecting / suspended) never hit the network. One
@@ -205,7 +329,7 @@ export class Poller {
         logger.debug(`Poller: skipping ${accountId} (${reason})`);
         this.skipLoggedThisCycle.add(accountId);
       }
-      return;
+      return false;
     }
 
     const result = this.manager.getClient(accountId);
@@ -214,7 +338,7 @@ export class Poller {
       // (race between getStatus and getClient — e.g., a `close` event landed
       // between the two calls). Quietly skip — the next poll cycle re-checks.
       logger.debug(`Poller: skipping ${accountId} (getClient race: ${result.error})`);
-      return;
+      return false;
     }
 
     const client = result;
@@ -251,6 +375,7 @@ export class Poller {
     // searchMessages call (caught by poll()'s outer try/catch) leaves
     // lastPolledAt unchanged for this account.
     this.lastPolledAt.set(accountId, new Date());
+    return true;
   }
 
   /**

@@ -66,14 +66,14 @@ export const SEARCH_MESSAGES_TOOL: Tool = {
         items: { type: "string" },
         description:
           "Exclude messages that have any of these custom IMAP keywords set (e.g. ['ClaudeProcessed', 'ClaudeReplied']). " +
-          "First keyword filtered server-side; remainder filtered in memory.",
+          "Case-insensitive; filtered client-side against each message's flags.",
       },
       include_keywords: {
         type: "array",
         items: { type: "string" },
         description:
           "Return only messages that have at least one of these custom IMAP keywords set (OR semantics). " +
-          "Uses server-side IMAP KEYWORD filtering.",
+          "Case-insensitive; filtered client-side against each message's flags.",
       },
     },
     required: [],

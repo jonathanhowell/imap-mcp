@@ -739,12 +739,8 @@ describe("Poller", () => {
 
       // Two calls — one per account. Order matches getAccountIds() order.
       expect(mockSearchMessages).toHaveBeenCalledTimes(2);
-      const acctASince = new Date(
-        mockSearchMessages.mock.calls[0][1].since as string
-      ).getTime();
-      const acctBSince = new Date(
-        mockSearchMessages.mock.calls[1][1].since as string
-      ).getTime();
+      const acctASince = new Date(mockSearchMessages.mock.calls[0][1].since as string).getTime();
+      const acctBSince = new Date(mockSearchMessages.mock.calls[1][1].since as string).getTime();
 
       const now = Date.now();
       // acctA had a prior stamp 1h ago → incremental window is (stamp - 24h),
@@ -964,6 +960,154 @@ describe("Poller", () => {
       (poller as unknown as Record<string, unknown>)["cache"] = new Map([["acctA", []]]);
       const result = poller.query(new Date(0).toISOString());
       expect(result.freshness.acctA.cache_age_seconds).toBe(300);
+    });
+  });
+
+  // --- Silent-death regressions (2026-11 incident) ---
+  describe("poll loop resilience + staleness", () => {
+    function makeManager(
+      ids: string[],
+      statusOf: (id: string) => { kind: string } = () => ({ kind: "connected" })
+    ) {
+      return {
+        getAccountIds: vi.fn().mockReturnValue(ids),
+        getStatus: vi.fn().mockImplementation((id: string) => statusOf(id)),
+        getClient: vi.fn().mockImplementation((id: string) => ({ id })),
+        kick: vi.fn(),
+      } as unknown as ConnectionManager & { kick: ReturnType<typeof vi.fn> };
+    }
+
+    it("a hung account poll times out, is logged, kicks the connection, and does not block other accounts or later cycles", async () => {
+      const manager = makeManager(["hung", "ok"]);
+      mockSearchMessages.mockImplementation((client: unknown) =>
+        (client as { id: string }).id === "hung" ? new Promise(() => {}) : Promise.resolve([])
+      );
+      const poller = new Poller(manager, 300);
+      poller.start();
+      await vi.advanceTimersByTimeAsync(10);
+
+      // "ok" was polled even though "hung" (listed first) never returned.
+      expect(poller.getLastPolledAt("ok")).not.toBeNull();
+      expect(poller.getLastPolledAt("hung")).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(manager.kick).toHaveBeenCalledWith("hung", "poll timed out");
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.stringContaining("failed to poll account hung")
+      );
+      expect(poller.query("1970-01-01T00:00:00Z").freshness.hung.poller_error).toBe(
+        "poll timed out"
+      );
+
+      // Loop is still alive: the failed account is retried within 30s.
+      const calls = mockSearchMessages.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(mockSearchMessages.mock.calls.length).toBeGreaterThan(calls);
+      poller.stop();
+    });
+
+    it("an account skipped while reconnecting is polled within 30s of recovering", async () => {
+      let kind = "reconnecting";
+      const manager = makeManager(["a"], () =>
+        kind === "connected" ? { kind } : { kind, attempt: 1 }
+      );
+      const poller = new Poller(manager, 300);
+      poller.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mockSearchMessages).not.toHaveBeenCalled();
+
+      kind = "connected";
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(mockSearchMessages).toHaveBeenCalledTimes(1);
+      expect(poller.getLastPolledAt("a")).not.toBeNull();
+      poller.stop();
+    });
+
+    it("query() reports stale + poller_error once last_polled_at is older than 3x the interval", async () => {
+      let kind = "connected";
+      const manager = makeManager(["a"], () => ({ kind, attempt: 4 }));
+      const poller = new Poller(manager, 60);
+      poller.start();
+      await vi.advanceTimersByTimeAsync(10);
+
+      let result = poller.query("1970-01-01T00:00:00Z");
+      expect(result.stale).toBe(false);
+      expect(result.freshness.a).toMatchObject({ stale: false, poller_error: null });
+
+      kind = "reconnecting"; // every later cycle skips the account
+      await vi.advanceTimersByTimeAsync(215_000);
+      result = poller.query("1970-01-01T00:00:00Z");
+      expect(result.stale).toBe(true);
+      expect(result.freshness.a.stale).toBe(true);
+      expect(result.freshness.a.poller_error).toMatch(/no successful poll/);
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("a cache is stale"));
+      poller.stop();
+    });
+  });
+
+  describe("cold cache: cache_state + warm()", () => {
+    function makeManager(ids: string[], kindOf: (id: string) => string = () => "connected") {
+      return {
+        getAccountIds: vi.fn().mockReturnValue(ids),
+        getStatus: vi.fn().mockImplementation((id: string) => ({ kind: kindOf(id), attempt: 1 })),
+        getClient: vi.fn().mockImplementation((id: string) => ({ id })),
+        kick: vi.fn(),
+      } as unknown as ConnectionManager;
+    }
+
+    it("query() before any poll reports cache_state cold (top-level and per account)", () => {
+      const poller = new Poller(makeManager(["a"]), 300);
+      const result = poller.query("1970-01-01T00:00:00Z");
+      expect(result.cache_state).toBe("cold");
+      expect(result.freshness.a.cache_state).toBe("cold");
+      expect(result.results).toEqual([]);
+    });
+
+    it("warm() polls a never-polled account so the next query is warm with results", async () => {
+      mockSearchMessages.mockResolvedValue([
+        {
+          uid: 1,
+          from: "a@b.com",
+          subject: "hi",
+          date: new Date().toISOString(),
+          unread: true,
+          folder: "INBOX",
+          to: [],
+          cc: [],
+          keywords: [],
+        },
+      ]);
+      const poller = new Poller(makeManager(["a"]), 300);
+      await poller.warm(undefined, 15_000);
+      const result = poller.query("1970-01-01T00:00:00Z");
+      expect(result.cache_state).toBe("warm");
+      expect(result.results).toHaveLength(1);
+    });
+
+    it("warm() gives up after maxWaitMs and the query stays cold", async () => {
+      mockSearchMessages.mockImplementation(() => new Promise(() => {}));
+      const poller = new Poller(makeManager(["a"]), 300);
+      let done = false;
+      void poller.warm("a", 15_000).then(() => (done = true));
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(done).toBe(true);
+      expect(poller.query("1970-01-01T00:00:00Z", "a").cache_state).toBe("cold");
+    });
+
+    it("one cold account makes a multi-account query cold; warm() skips non-connected accounts", async () => {
+      const poller = new Poller(
+        makeManager(["up", "down"], (id) => (id === "up" ? "connected" : "reconnecting")),
+        300
+      );
+      await poller.warm(undefined, 15_000);
+      expect(mockSearchMessages).toHaveBeenCalledTimes(1);
+      const result = poller.query("1970-01-01T00:00:00Z");
+      expect(result.cache_state).toBe("cold");
+      expect(result.freshness.up.cache_state).toBe("warm");
+      expect(result.freshness.down.cache_state).toBe("cold");
+      expect(poller.query("1970-01-01T00:00:00Z", "up").cache_state).toBe("warm");
     });
   });
 });

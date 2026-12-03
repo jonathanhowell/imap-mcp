@@ -1,7 +1,7 @@
 import { ImapFlow } from "imapflow";
 import { logger } from "../logger.js";
 import type { AccountConfig } from "../config/types.js";
-import { classifyConnectionError, humanReason } from "./error-classifier.js";
+import { classifyConnectionError, humanReason, transientReason } from "./error-classifier.js";
 
 /**
  * Phase 12 D-01: Four-state union — `failed` is removed entirely. Transient
@@ -24,6 +24,46 @@ export type AccountConnectionStatus =
 const BACKOFF_INITIAL_MS = 1_000;
 const BACKOFF_MULTIPLIER = 2;
 const BACKOFF_CAP_MS = 120_000;
+
+// A connect() that has not settled after this long is abandoned and counted as
+// a transient failure. imapflow's own connection/greeting timeouts do not cover
+// every phase of the handshake; without this cap one hung connect() parks the
+// reconnect loop forever (status stuck at `reconnecting`, next_retry_at in the
+// past).
+const CONNECT_TIMEOUT_MS = 60_000;
+
+// Heartbeat: NOOP on every connected client. Two jobs:
+//   1. Keep the socket busy. imapflow only auto-IDLEs once a mailbox is
+//      selected, so a freshly (re)connected client sits silent and is killed by
+//      `socketTimeout` after 90s — which made every account flap continuously.
+//   2. Detect zombie connections (command never answered, no `close` event) and
+//      force a reconnect instead of leaving the account `connected` but dead.
+const HEARTBEAT_INTERVAL_MS = 45_000;
+const HEARTBEAT_TIMEOUT_MS = 30_000;
+
+class TimeoutError extends Error {
+  code = "ETIMEDOUT";
+}
+
+/** Reject with TimeoutError if `promise` has not settled within `ms`. */
+export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(
+      () => reject(new TimeoutError(`${what} timed out after ${Math.round(ms / 1000)}s`)),
+      ms
+    );
+    promise.then(
+      (value) => {
+        globalThis.clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        globalThis.clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    );
+  });
+}
 
 /**
  * Full-jitter exponential backoff (D-09 / AWS pattern). Returns a delay in
@@ -102,6 +142,14 @@ export class AccountConnection {
   private connectedAt: Date | null = null;
   private lastError: string | null = null;
   private lastErrorAt: Date | null = null;
+  // Stock string for `lastError` (humanReason / transientReason) — the only
+  // form of the error that tools may surface.
+  private lastErrorReason: string | null = null;
+
+  // Bumped by forceReconnect(). A reconnect loop that sees a newer generation
+  // than the one it was started with exits without touching state.
+  private generation = 0;
+  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(accountId: string, config: AccountConfig) {
     this.accountId = accountId;
@@ -112,6 +160,161 @@ export class AccountConnection {
   }
 
   getStatus(): AccountConnectionStatus {
+    // Self-heal: a client that is no longer usable but never emitted `close`
+    // would otherwise be reported (and handed out) as connected forever.
+    if (this.status.kind === "connected" && this.status.client.usable === false) {
+      this.kick("connection no longer usable");
+    }
+    return this.status;
+  }
+
+  /** Stock (credential-safe) description of the last error, or null. */
+  getLastErrorReason(): string | null {
+    return this.lastErrorReason;
+  }
+
+  private recordError(err: unknown, reason: string): string {
+    const message = err instanceof Error ? err.message : String(err);
+    this.lastError = message;
+    this.lastErrorAt = new Date();
+    this.lastErrorReason = reason;
+    return message;
+  }
+
+  private markConnected(client: ImapFlow): void {
+    this.status = { kind: "connected", client };
+    this.connectedAt = new Date();
+    this.lastError = null;
+    this.lastErrorAt = null;
+    this.lastErrorReason = null;
+    this.startHeartbeat(client);
+  }
+
+  /** connect() bounded by CONNECT_TIMEOUT_MS; a timed-out client is closed. */
+  private async connectClient(client: ImapFlow): Promise<void> {
+    try {
+      await withTimeout(client.connect(), CONNECT_TIMEOUT_MS, "Connect");
+    } catch (err) {
+      if (err instanceof TimeoutError) {
+        try {
+          client.close();
+        } catch {
+          // already closed
+        }
+      }
+      throw err;
+    }
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) globalThis.clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
+  private startHeartbeat(client: ImapFlow): void {
+    this.stopHeartbeat();
+    if (typeof client.noop !== "function") return;
+    const tick = (): void => {
+      this.heartbeatTimer = null;
+      if (this.isShuttingDown) return;
+      if (this.status.kind !== "connected" || this.status.client !== client) return;
+      void this.heartbeat(client).then(() => {
+        if (this.status.kind === "connected" && this.status.client === client) {
+          this.heartbeatTimer = globalThis.setTimeout(tick, HEARTBEAT_INTERVAL_MS);
+          this.heartbeatTimer.unref?.();
+        }
+      });
+    };
+    this.heartbeatTimer = globalThis.setTimeout(tick, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private async heartbeat(client: ImapFlow): Promise<void> {
+    const bytesRead = (): number =>
+      (client as unknown as { socket?: { bytesRead?: number } }).socket?.bytesRead ?? -1;
+    const before = bytesRead();
+    try {
+      await withTimeout(client.noop(), HEARTBEAT_TIMEOUT_MS, "Heartbeat NOOP");
+    } catch (err) {
+      // NOOP queues behind any command in flight. If the server is still
+      // sending us data, a slow command (large download) is running — alive.
+      if (err instanceof TimeoutError && before >= 0 && bytesRead() > before) return;
+      if (this.status.kind !== "connected" || this.status.client !== client) return;
+      const message = err instanceof Error ? err.message : String(err);
+      logger.warn(`[${this.accountId}] Heartbeat failed (${message}) — forcing reconnect`);
+      this.kick("connection stopped responding", err);
+    }
+  }
+
+  /**
+   * Drop the current connection and start the reconnect loop. Used when the
+   * connection is known or suspected dead (heartbeat failure, poll timeout,
+   * unusable client). No-op unless currently `connected`.
+   */
+  kick(reason: string, err?: unknown): void {
+    if (this.isShuttingDown || this.status.kind !== "connected") return;
+    const client = this.status.client;
+    this.recordError(err ?? new Error(reason), reason);
+    logger.warn(`[${this.accountId}] Dropping connection: ${reason}`);
+    try {
+      // Rejects every pending command / lock waiter on this client.
+      client.close();
+    } catch {
+      // already closed
+    }
+    // close() normally emits `close` (→ beginReconnect); call directly as well
+    // in case it did not. beginReconnect is idempotent.
+    this.beginReconnect();
+  }
+
+  private beginReconnect(immediate = false): Promise<void> {
+    if (this.isShuttingDown || this.reconnectInFlight) return Promise.resolve();
+    this.reconnectInFlight = true;
+    this.stopHeartbeat();
+    this.abortController = new AbortController();
+    const gen = this.generation;
+    return this.runReconnectLoop(gen, immediate).finally(() => {
+      if (gen === this.generation) this.reconnectInFlight = false;
+    });
+  }
+
+  /**
+   * Operator-initiated reconnect (reconnect_account tool). Works from any
+   * state, including `suspended` and a stalled `reconnecting`: abandons the
+   * current client and any running loop, then connects immediately. Resolves
+   * after the first attempt settles; if that attempt fails transiently the
+   * normal backoff loop keeps running in the background.
+   */
+  async forceReconnect(): Promise<AccountConnectionStatus> {
+    if (this.isShuttingDown) return this.status;
+    logger.info(`[${this.accountId}] Manual reconnect requested`);
+    this.generation++;
+    this.abortController.abort();
+    this.stopHeartbeat();
+    const old = this.currentClient;
+    this.currentClient = null;
+    if (old) {
+      old.removeAllListeners();
+      // Swallow late socket errors from the abandoned client.
+      old.on("error", () => {});
+      try {
+        old.close();
+      } catch {
+        // already closed
+      }
+    }
+    this.reconnectInFlight = false;
+    this.status = { kind: "connecting" };
+
+    await new Promise<void>((resolve) => {
+      this.reconnectInFlight = true;
+      this.abortController = new AbortController();
+      const gen = this.generation;
+      void this.runReconnectLoop(gen, true, resolve).finally(() => {
+        if (gen === this.generation) this.reconnectInFlight = false;
+        resolve();
+      });
+    });
     return this.status;
   }
 
@@ -175,23 +378,15 @@ export class AccountConnection {
         logger.info(`[${this.accountId}] Connection closed (shutting down)`);
         return;
       }
+      // A client we already replaced (timed-out connect, manual reconnect).
+      if (client !== this.currentClient) return;
 
       // D-10: synchronous race guard. Written BEFORE any await so two `close`
       // events emitted in the same microtask batch cannot both spawn a loop.
       if (this.reconnectInFlight) return;
-      this.reconnectInFlight = true;
 
       logger.info(`[${this.accountId}] Connection closed unexpectedly, starting reconnect`);
-      this.abortController = new AbortController();
-
-      void this.runReconnectLoop()
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          logger.error(`[${this.accountId}] Reconnect loop error: ${msg}`);
-        })
-        .finally(() => {
-          this.reconnectInFlight = false;
-        });
+      void this.beginReconnect();
     });
   }
 
@@ -208,13 +403,23 @@ export class AccountConnection {
    * reconnect machinery — it logs at error and leaves the state untouched.
    * D-14: per-attempt logging is throttled (see `shouldLogAttempt`).
    */
-  private async runReconnectLoop(): Promise<void> {
-    try {
-      let attempt = 1;
-      let lastLoggedError: string | null = null;
+  private async runReconnectLoop(
+    gen: number,
+    immediate = false,
+    onFirstAttempt?: () => void
+  ): Promise<void> {
+    const live = (): boolean => !this.isShuttingDown && gen === this.generation;
+    let attempt = 1;
+    let lastLoggedError: string | null = null;
 
-      while (!this.isShuttingDown) {
-        const delayMs = backoffDelayMs(attempt);
+    while (live()) {
+      // D-12: the try wraps ONE iteration. An unexpected throw (logger crash,
+      // classifier exception, client construction) is logged and counted as a
+      // failed attempt — the loop itself never dies while the account is in a
+      // non-terminal state. (Previously the catch wrapped the whole loop, so
+      // one throw left the account `reconnecting` with nothing retrying.)
+      try {
+        const delayMs = immediate && attempt === 1 ? 0 : backoffDelayMs(attempt);
         const nextRetryAt = new Date(Date.now() + delayMs);
 
         // D-03: lastError on reconnecting status — populated from the previous
@@ -226,13 +431,15 @@ export class AccountConnection {
           lastError: this.lastError ?? "(none yet)",
         };
 
-        try {
-          await sleep(delayMs, this.abortController.signal);
-        } catch {
-          // AbortError — gracefulClose() interrupted; exit cleanly.
-          return;
+        if (delayMs > 0) {
+          try {
+            await sleep(delayMs, this.abortController.signal);
+          } catch {
+            // AbortError — gracefulClose() / forceReconnect() interrupted.
+            return;
+          }
         }
-        if (this.isShuttingDown) return;
+        if (!live()) return;
 
         // D-11: clean up the previous client's listeners BEFORE constructing
         // a new one. Without this, ImapFlow's internal listeners accumulate
@@ -246,17 +453,9 @@ export class AccountConnection {
         this.currentClient = client;
 
         try {
-          await client.connect();
-          this.status = { kind: "connected", client };
-          this.connectedAt = new Date();
-          this.lastError = null;
-          this.lastErrorAt = null;
-          logger.info(`[${this.accountId}] Reconnected on attempt ${attempt}`);
-          return;
+          await this.connectClient(client);
         } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.lastError = message;
-          this.lastErrorAt = new Date();
+          if (!live()) return;
 
           // CONN-03 / T-12-06: fatal verdict → suspended on attempt 1, no
           // further retries. humanReason returns a stock string — NEVER
@@ -264,37 +463,53 @@ export class AccountConnection {
           const verdict = classifyConnectionError(err);
           if (verdict === "fatal") {
             const reason = humanReason(err);
+            this.recordError(err, reason);
             this.status = { kind: "suspended", reason, since: new Date() };
             logger.error(`[${this.accountId}] Account suspended: ${reason}`);
             return;
           }
+          const message = this.recordError(err, transientReason(err));
 
           // D-14: throttled per-attempt logging. Always log at warn on attempts
           // 1..3, on the powers-of-two sequence, or when the error message
           // changes; otherwise log at debug.
           const isNewError = message !== lastLoggedError;
           if (shouldLogAttempt(attempt) || isNewError) {
-            logger.warn(
-              `[${this.accountId}] Reconnect attempt ${attempt} failed: ${message}`
-            );
+            logger.warn(`[${this.accountId}] Reconnect attempt ${attempt} failed: ${message}`);
             lastLoggedError = message;
           } else {
             logger.debug(
               `[${this.accountId}] Reconnect attempt ${attempt} failed (throttled): ${message}`
             );
           }
-
           attempt++;
+          continue;
         }
+
+        if (!live()) {
+          // Superseded (manual reconnect / shutdown) while connecting.
+          if (this.currentClient !== client) {
+            client.removeAllListeners();
+            client.on("error", () => {});
+            try {
+              client.close();
+            } catch {
+              // already closed
+            }
+          }
+          return;
+        }
+        this.markConnected(client);
+        logger.info(`[${this.accountId}] Reconnected on attempt ${attempt}`);
+        return;
+      } catch (err: unknown) {
+        const msg = this.recordError(err, "internal error during reconnect");
+        logger.error(`[${this.accountId}] Unexpected error in reconnect loop: ${msg}`);
+        attempt++;
+      } finally {
+        onFirstAttempt?.();
+        onFirstAttempt = undefined;
       }
-    } catch (err: unknown) {
-      // D-12: outer safety net for unexpected throws inside the loop
-      // (logger crash, classifier exception). Log at error and leave the
-      // status untouched — do NOT transition to suspended, that would mask a
-      // code bug as a fatal account error. The next `close` event re-enters
-      // the loop from a clean state.
-      const msg = err instanceof Error ? err.message : String(err);
-      logger.error(`[${this.accountId}] Unexpected error in reconnect loop: ${msg}`);
     }
   }
 
@@ -316,46 +531,34 @@ export class AccountConnection {
     this.currentClient = client;
 
     try {
-      await client.connect();
-      this.status = { kind: "connected", client };
-      this.connectedAt = new Date();
-      this.lastError = null;
-      this.lastErrorAt = null;
+      await this.connectClient(client);
+      this.markConnected(client);
       logger.info(`[${this.accountId}] Connected`);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.lastError = message;
-      this.lastErrorAt = new Date();
-      logger.warn(`[${this.accountId}] Initial connect failed: ${message}`);
-
       // Initial-connect fatal fast-path: classify BEFORE entering the
       // reconnect loop so we skip the first sleep on credentials / TLS
       // failures (RESEARCH Open Question 2).
       const verdict = classifyConnectionError(err);
+      const reason = verdict === "fatal" ? humanReason(err) : transientReason(err);
+      const message = this.recordError(err, reason);
+      logger.warn(`[${this.accountId}] Initial connect failed: ${message}`);
+
       if (verdict === "fatal") {
-        const reason = humanReason(err);
         this.status = { kind: "suspended", reason, since: new Date() };
-        logger.error(
-          `[${this.accountId}] Account suspended on initial connect: ${reason}`
-        );
+        logger.error(`[${this.accountId}] Account suspended on initial connect: ${reason}`);
         return;
       }
 
-      // Transient — enter the unbounded reconnect loop. Set the race guard
-      // so a concurrent `close` event on the failed client cannot spawn a
-      // second loop.
-      this.reconnectInFlight = true;
-      this.abortController = new AbortController();
-      try {
-        await this.runReconnectLoop();
-      } finally {
-        this.reconnectInFlight = false;
-      }
+      // Transient — enter the unbounded reconnect loop. beginReconnect sets
+      // the race guard so a concurrent `close` event on the failed client
+      // cannot spawn a second loop.
+      await this.beginReconnect();
     }
   }
 
   async gracefulClose(): Promise<void> {
     this.isShuttingDown = true;
+    this.stopHeartbeat();
     this.abortController.abort();
     logger.info(`[${this.accountId}] Graceful close initiated`);
 

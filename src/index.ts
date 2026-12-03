@@ -14,6 +14,7 @@ import { FLAG_MESSAGE_TOOL, handleFlagMessage } from "./tools/flag-message.js";
 import { UNFLAG_MESSAGE_TOOL, handleUnflagMessage } from "./tools/unflag-message.js";
 import { Poller } from "./polling/poller.js";
 import { GET_NEW_MAIL_TOOL, handleGetNewMail } from "./tools/get-new-mail.js";
+import { RECONNECT_ACCOUNT_TOOL, handleReconnectAccount } from "./tools/reconnect-account.js";
 import { installUnhandledRejectionHandler } from "./process-handlers.js";
 
 const TOOLS = [
@@ -27,6 +28,7 @@ const TOOLS = [
   FLAG_MESSAGE_TOOL,
   UNFLAG_MESSAGE_TOOL,
   GET_NEW_MAIL_TOOL,
+  RECONNECT_ACCOUNT_TOOL,
 ];
 
 async function main(): Promise<void> {
@@ -56,7 +58,7 @@ async function main(): Promise<void> {
   process.on("SIGINT", shutdown);
 
   const server = new Server(
-    { name: "imap-mcp", version: "0.1.0" },
+    { name: "imap-mcp", version: "0.3.0" },
     { capabilities: { tools: {} } }
   );
 
@@ -101,7 +103,8 @@ async function main(): Promise<void> {
       case "download_attachment":
         return handleDownloadAttachment(
           params as unknown as Parameters<typeof handleDownloadAttachment>[0],
-          manager
+          manager,
+          config.attachments_dir
         ) as AnyToolResult;
       case "flag_message":
         return handleFlagMessage(
@@ -118,6 +121,12 @@ async function main(): Promise<void> {
       case "get_new_mail":
         return handleGetNewMail(
           params as unknown as Parameters<typeof handleGetNewMail>[0],
+          poller
+        ) as AnyToolResult;
+      case "reconnect_account":
+        return handleReconnectAccount(
+          params as unknown as Parameters<typeof handleReconnectAccount>[0],
+          manager,
           poller
         ) as AnyToolResult;
       default:

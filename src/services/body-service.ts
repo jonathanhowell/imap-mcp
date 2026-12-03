@@ -1,6 +1,8 @@
 import { convert } from "html-to-text";
 import EmailReplyParser from "email-reply-parser";
-import type { AttachmentMeta } from "../types.js";
+import type { Readable } from "stream";
+import type { ImapFlow } from "imapflow";
+import type { AttachmentMeta, LinkRef } from "../types.js";
 
 /**
  * Minimal shape of imapflow's MessageStructureObject used for BODYSTRUCTURE traversal.
@@ -116,4 +118,128 @@ export function extractBody(
   }
 
   return plainText;
+}
+
+/** Minimal shape of the htmlparser2 DOM nodes html-to-text hands to formatters. */
+interface DomNode {
+  type?: string;
+  name?: string;
+  data?: string;
+  attribs?: Record<string, string>;
+  children?: DomNode[];
+}
+
+function nodeText(node: DomNode): string {
+  if (node.type === "text") return node.data ?? "";
+  // An image-only anchor has no text; its alt is the closest thing to a label.
+  if (node.name === "img") return node.attribs?.alt ?? "";
+  return (node.children ?? []).map(nodeText).join("");
+}
+
+/**
+ * Extract every `<a href>` from an HTML body as `{ text, url }`, in document
+ * order, deduplicated on the (text, url) pair.
+ *
+ * SECURITY: `url` is the href exactly as authored (after HTML entity decoding,
+ * which is what a browser would navigate to). It is never fetched, resolved
+ * against a base, unwrapped from a tracking redirect, or normalised — the agent
+ * must see the real destination behind the anchor text, which is what exposes
+ * a phishing link whose text shows a different URL. Empty and same-page
+ * (`#...`) hrefs are skipped.
+ */
+export function extractLinks(html: string): LinkRef[] {
+  const links: LinkRef[] = [];
+  const seen = new Set<string>();
+  convert(html, {
+    wordwrap: false,
+    formatters: {
+      collectLink: (elem) => {
+        const node = elem as unknown as DomNode;
+        const url = (node.attribs?.href ?? "").trim();
+        if (url === "" || url.startsWith("#")) return;
+        const text = nodeText(node).replace(/\s+/g, " ").trim();
+        const key = `${text}\u0000${url}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        links.push({ text, url });
+      },
+    },
+    selectors: [
+      { selector: "a", format: "collectLink" },
+      { selector: "img", format: "skip" },
+    ],
+  });
+  return links;
+}
+
+// format "full" returns the raw RFC 822 source. Cap it so one message with
+// large attachments cannot produce a multi-megabyte tool result.
+export const MAX_SOURCE_BYTES = 1_000_000;
+
+export interface LoadedBody {
+  body: string;
+  links: LinkRef[];
+  /** Present (true) only when format is "full" and the source exceeded MAX_SOURCE_BYTES. */
+  source_truncated?: true;
+}
+
+async function downloadPart(client: ImapFlow, uid: number, partId: string): Promise<string> {
+  // client.download() decodes Content-Transfer-Encoding (base64,
+  // quoted-printable, …) — fetchOne bodyParts returns raw encoded bytes.
+  const { content } = await client.download(String(uid), partId, { uid: true });
+  const chunks: Buffer[] = [];
+  for await (const chunk of content as Readable) {
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
+
+/**
+ * Load a message body in the requested format plus the links of its HTML part.
+ *
+ * - `clean` / `truncated`: decoded text/plain part (HTML converted to text when
+ *   there is no plain part), post-processed by `extractBody`.
+ * - `full`: the raw message source — all headers and every MIME part exactly
+ *   as transmitted (undecoded), capped at MAX_SOURCE_BYTES.
+ *
+ * `links` comes from the text/html part whenever one exists — including when
+ * the body shown is the text/plain alternative, whose "click here" wording
+ * typically carries no URL at all.
+ */
+export async function loadBody(
+  client: ImapFlow,
+  uid: number,
+  structure: Pick<ParsedBodyStructure, "textPartId" | "htmlPartId">,
+  format: BodyFormat,
+  maxChars: number
+): Promise<LoadedBody> {
+  const { textPartId, htmlPartId } = structure;
+  const html = htmlPartId !== null ? await downloadPart(client, uid, htmlPartId) : null;
+  const links = html !== null ? extractLinks(html) : [];
+
+  if (format === "full") {
+    const msg = await client.fetchOne(
+      String(uid),
+      { uid: true, source: { start: 0, maxLength: MAX_SOURCE_BYTES + 1 } },
+      { uid: true }
+    );
+    const source = (msg && msg.source) || Buffer.alloc(0);
+    if (source.length > MAX_SOURCE_BYTES) {
+      return {
+        body: source.subarray(0, MAX_SOURCE_BYTES).toString("utf-8"),
+        links,
+        source_truncated: true,
+      };
+    }
+    return { body: source.toString("utf-8"), links };
+  }
+
+  if (textPartId !== null) {
+    const text = await downloadPart(client, uid, textPartId);
+    return { body: extractBody(text, false, format, maxChars), links };
+  }
+  if (html !== null) {
+    return { body: extractBody(html, true, format, maxChars), links };
+  }
+  return { body: "", links };
 }

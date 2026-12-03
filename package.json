@@ -1,6 +1,6 @@
 {
   "name": "imap-mcp",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "IMAP Model Context Protocol server for reading, searching, and monitoring email",
   "type": "module",
   "scripts": {

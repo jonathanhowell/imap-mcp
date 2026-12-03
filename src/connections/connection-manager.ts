@@ -97,6 +97,25 @@ export class ConnectionManager {
     return this.connections.get(accountId)?.getLastError() ?? null;
   }
 
+  /** Stock (credential-safe) description of the last error — safe to surface. */
+  getLastErrorReason(accountId: string): string | null {
+    return this.connections.get(accountId)?.getLastErrorReason() ?? null;
+  }
+
+  /** Drop a connection believed dead; the normal reconnect loop takes over. */
+  kick(accountId: string, reason: string): void {
+    this.connections.get(accountId)?.kick(reason);
+  }
+
+  /** Manual reconnect from any state. See AccountConnection.forceReconnect. */
+  async reconnect(accountId: string): Promise<AccountConnectionStatus | { error: string }> {
+    const connection = this.connections.get(accountId);
+    if (!connection) {
+      return { error: `account "${accountId}" is not configured` };
+    }
+    return connection.forceReconnect();
+  }
+
   getLastErrorAt(accountId: string): Date | null {
     return this.connections.get(accountId)?.getLastErrorAt() ?? null;
   }

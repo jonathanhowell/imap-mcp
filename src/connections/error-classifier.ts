@@ -161,3 +161,32 @@ export function humanReason(err: unknown): string {
   // reach here in production. Stock string, never `err.message`.
   return GENERIC_FALLBACK_REASON;
 }
+
+const TRANSIENT_CODE_REASONS: Record<string, string> = {
+  ENOTFOUND: "DNS lookup failed",
+  EAI_AGAIN: "DNS lookup failed",
+  ECONNRESET: "connection reset by server",
+  EPIPE: "connection reset by server",
+  ECONNREFUSED: "connection refused",
+  ETIMEDOUT: "connection timed out",
+  ETIMEOUT: "connection timed out",
+  CONNECT_TIMEOUT: "connection timed out",
+  GREETING_TIMEOUT: "connection timed out",
+  EADDRNOTAVAIL: "network unavailable",
+  ENETUNREACH: "network unavailable",
+  EHOSTUNREACH: "network unavailable",
+  NoConnection: "connection not available",
+};
+
+/**
+ * Map a transient (non-fatal) error to a stock string that is safe to surface
+ * to an agent. Same contract as `humanReason`: keyed on `err.code` only, never
+ * echoes `err.message` (which may contain `auth.user` or transport metadata).
+ */
+export function transientReason(err: unknown): string {
+  if (err instanceof Error) {
+    const code = readStringField(err, "code");
+    if (code && TRANSIENT_CODE_REASONS[code]) return TRANSIENT_CODE_REASONS[code];
+  }
+  return "connection error";
+}

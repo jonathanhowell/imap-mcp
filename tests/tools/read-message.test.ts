@@ -42,7 +42,7 @@ function makeMockManager(clientOverrides: Record<string, unknown> = {}): Connect
 }
 
 describe("read_message", () => {
-  it("READ-01: format=full returns plain text body", async () => {
+  it("READ-01: format=clean returns plain text body", async () => {
     const manager = makeMockManager();
     const client = (manager.getClient as ReturnType<typeof vi.fn>)();
     client.fetchOne.mockResolvedValueOnce({
@@ -52,7 +52,7 @@ describe("read_message", () => {
     });
     client.download.mockResolvedValueOnce(makeDownloadResponse("Hello plain text"));
 
-    const result = await handleReadMessage({ account: "test", uid: 42, format: "full" }, manager);
+    const result = await handleReadMessage({ account: "test", uid: 42, format: "clean" }, manager);
     expect(result.isError).toBe(false);
     const body = JSON.parse(result.content[0].text);
     expect(body.body).toBe("Hello plain text");
@@ -62,7 +62,7 @@ describe("read_message", () => {
     expect(Array.isArray(body.attachments)).toBe(true);
   });
 
-  it("READ-01: format=full falls back to HTML-stripped body when no text/plain part", async () => {
+  it("READ-01: format=clean falls back to HTML-stripped body when no text/plain part", async () => {
     const htmlBodyStructure = { type: "text/html", size: 100 };
     const manager = makeMockManager();
     const client = (manager.getClient as ReturnType<typeof vi.fn>)();
@@ -73,7 +73,7 @@ describe("read_message", () => {
     });
     client.download.mockResolvedValueOnce(makeDownloadResponse("<p>Hello <b>HTML</b></p>"));
 
-    const result = await handleReadMessage({ account: "test", uid: 43, format: "full" }, manager);
+    const result = await handleReadMessage({ account: "test", uid: 43, format: "clean" }, manager);
     expect(result.isError).toBe(false);
     const body = JSON.parse(result.content[0].text);
     expect(body.body).toContain("Hello");
@@ -179,5 +179,91 @@ describe("read_message", () => {
     );
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("account not found");
+  });
+
+  describe("links + raw source", () => {
+    const alternative = {
+      type: "multipart/alternative",
+      childNodes: [
+        { type: "text/plain", part: "1", size: 50 },
+        { type: "text/html", part: "2", size: 200 },
+      ],
+    };
+    const html =
+      '<p>Check repair progress online by <a href="https://track.example.com/r?u=abc&amp;id=7">clicking here</a>.</p>';
+
+    function setup(structure: unknown, parts: Record<string, string>, source?: Buffer) {
+      const manager = makeMockManager();
+      const client = (manager.getClient as ReturnType<typeof vi.fn>)();
+      client.fetchOne.mockImplementation((_uid: string, query: { source?: unknown }) =>
+        Promise.resolve(
+          query.source
+            ? { source }
+            : {
+                bodyStructure: structure,
+                envelope: makeEnvelope("test@example.com", "Repair", new Date("2024-01-01")),
+                flags: new Set(),
+              }
+        )
+      );
+      client.download.mockImplementation((_uid: string, part: string) =>
+        Promise.resolve(makeDownloadResponse(parts[part]))
+      );
+      return { manager, client };
+    }
+
+    it("returns links from the HTML part even when the body shown is the text/plain alternative", async () => {
+      const { manager } = setup(alternative, {
+        "1": "Check repair progress online by clicking here.",
+        "2": html,
+      });
+      const result = await handleReadMessage({ account: "test", uid: 1 }, manager);
+      const body = JSON.parse(result.content[0].text);
+      expect(body.body).toBe("Check repair progress online by clicking here.");
+      expect(body.links).toEqual([
+        { text: "clicking here", url: "https://track.example.com/r?u=abc&id=7" },
+      ]);
+    });
+
+    it("links is [] for a message with no HTML part", async () => {
+      const { manager } = setup(plainTextBodyStructure, { "1": "see https://example.com" });
+      const result = await handleReadMessage({ account: "test", uid: 1 }, manager);
+      expect(JSON.parse(result.content[0].text).links).toEqual([]);
+    });
+
+    it("format=full returns the raw source (headers + undecoded parts), not the decoded text", async () => {
+      const raw =
+        "From: a@example.com\r\nSubject: Repair\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n";
+      const { manager, client } = setup(alternative, { "1": "Hello", "2": html }, Buffer.from(raw));
+      const full = JSON.parse(
+        (await handleReadMessage({ account: "test", uid: 1, format: "full" }, manager)).content[0]
+          .text
+      );
+      expect(full.body).toBe(raw);
+      expect(full.source_truncated).toBeUndefined();
+      expect(full.links).toHaveLength(1);
+      expect(client.fetchOne).toHaveBeenCalledWith(
+        "1",
+        expect.objectContaining({ source: expect.anything() }),
+        { uid: true }
+      );
+
+      const clean = JSON.parse(
+        (await handleReadMessage({ account: "test", uid: 1, format: "clean" }, manager)).content[0]
+          .text
+      );
+      expect(clean.body).toBe("Hello");
+      expect(clean.body).not.toBe(full.body);
+    });
+
+    it("format=full flags a source cut at the 1 MB cap", async () => {
+      const { manager } = setup(plainTextBodyStructure, {}, Buffer.alloc(1_000_001, "a"));
+      const full = JSON.parse(
+        (await handleReadMessage({ account: "test", uid: 1, format: "full" }, manager)).content[0]
+          .text
+      );
+      expect(full.source_truncated).toBe(true);
+      expect(full.body.length).toBe(1_000_000);
+    });
   });
 });

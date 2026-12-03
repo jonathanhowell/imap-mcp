@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { extractBody, parseBodyStructure } from "../../src/services/body-service.js";
+import { extractBody, extractLinks, parseBodyStructure } from "../../src/services/body-service.js";
 import type { MessageStructureObject } from "../../src/services/body-service.js";
 
 describe("body-service", () => {
@@ -251,5 +251,51 @@ describe("body-service", () => {
 
   it("returns empty string for empty input", () => {
     expect(extractBody("", false, "full")).toBe("");
+  });
+
+  describe("extractLinks", () => {
+    it("returns { text, url } in document order, deduplicated on the pair", () => {
+      const html = `
+        <a href="https://a.example/1">First</a>
+        <p>text <a href="https://b.example/2"><b>Second</b>   link</a></p>
+        <a href="https://a.example/1">First</a>
+        <a href="https://a.example/1">Other text, same URL</a>`;
+      expect(extractLinks(html)).toEqual([
+        { text: "First", url: "https://a.example/1" },
+        { text: "Second link", url: "https://b.example/2" },
+        { text: "Other text, same URL", url: "https://a.example/1" },
+      ]);
+    });
+
+    it("surfaces the real href behind disguised anchor text, verbatim", () => {
+      const html =
+        '<a href="http://evil.example/login?next=https%3A%2F%2Fbank.example">https://bank.example/login</a>';
+      expect(extractLinks(html)).toEqual([
+        {
+          text: "https://bank.example/login",
+          url: "http://evil.example/login?next=https%3A%2F%2Fbank.example",
+        },
+      ]);
+    });
+
+    it("does not unwrap tracking redirects or resolve relative URLs", () => {
+      const html =
+        '<base href="https://x.example/"><a href="https://click.example/t?url=https://dest.example">Go</a><a href="/rel">Rel</a>';
+      expect(extractLinks(html).map((l) => l.url)).toEqual([
+        "https://click.example/t?url=https://dest.example",
+        "/rel",
+      ]);
+    });
+
+    it("uses img alt for image-only anchors; keeps mailto; skips empty and #fragment hrefs", () => {
+      const html = `
+        <a href="https://shop.example"><img src="x.png" alt="Shop now"></a>
+        <a href="mailto:help@example.com">Email us</a>
+        <a href="#top">Top</a><a href="">Empty</a><a name="anchor">No href</a>`;
+      expect(extractLinks(html)).toEqual([
+        { text: "Shop now", url: "https://shop.example" },
+        { text: "Email us", url: "mailto:help@example.com" },
+      ]);
+    });
   });
 });

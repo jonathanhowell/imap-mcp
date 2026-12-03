@@ -51,39 +51,25 @@ export async function searchMessages(
   else if (unread === false) criteria.seen = true;
   // unread=undefined → seen not included
   if (body !== undefined) criteria.body = body;
-  // exclude: first keyword server-side, rest post-filtered
-  if (excludeKeywords?.length) criteria.unKeyword = excludeKeywords[0];
-  // include: single keyword or OR array
-  if (includeKeywords?.length === 1) criteria.keyword = includeKeywords[0];
-  else if (includeKeywords && includeKeywords.length > 1)
-    criteria.or = includeKeywords.map((k) => ({ keyword: k }));
-
-  const remainingExcludes = excludeKeywords?.slice(1) ?? [];
-
-  const applyPostFilters = (messages: SearchResultItem[]): SearchResultItem[] => {
-    if (remainingExcludes.length > 0) {
-      messages = messages.filter(
-        (m) =>
-          !remainingExcludes.some((k) =>
-            (m.keywords ?? []).some((mk) => mk.toLowerCase() === k.toLowerCase())
-          )
-      );
-    }
-    // include_keywords: in-memory filter — criteria.keyword/or is a hint only;
-    // not all servers support OR search and imapflow may not expose it on SearchObject.
-    if (includeKeywords?.length) {
-      messages = messages.filter((m) =>
-        includeKeywords.some((k) =>
-          (m.keywords ?? []).some((mk) => mk.toLowerCase() === k.toLowerCase())
-        )
-      );
-    }
-    return messages;
-  };
+  // Keyword filters are applied client-side against fetched FLAGS, never as
+  // SEARCH KEYWORD / UNKEYWORD terms. Server-side keyword search is unreliable:
+  // iCloud matches nothing for custom keywords (KEYWORD -> empty, UNKEYWORD -> all),
+  // and imapflow silently drops the term when the mailbox is opened read-only on
+  // servers that report empty PERMANENTFLAGS for EXAMINE (e.g. Gmail).
+  const lower = (list?: string[]) => (list ?? []).map((k) => k.toLowerCase());
+  const include = lower(includeKeywords);
+  const exclude = lower(excludeKeywords);
+  const keywordFilter: KeywordFilter | undefined =
+    include.length === 0 && exclude.length === 0
+      ? undefined
+      : (flags) => {
+          const have = new Set([...flags].map((f) => f.toLowerCase()));
+          if (exclude.some((k) => have.has(k))) return false;
+          return include.length === 0 || include.some((k) => have.has(k));
+        };
 
   if (folder !== "all") {
-    const messages = await searchFolder(client, folder, criteria, maxResults);
-    return applyPostFilters(messages);
+    return searchFolder(client, folder, criteria, maxResults, keywordFilter);
   }
 
   // Multi-folder mode: iterate all folders sequentially
@@ -94,15 +80,23 @@ export async function searchMessages(
     if (results.length >= maxResults) break;
     const remaining = maxResults - results.length;
     try {
-      const folderResults = await searchFolder(client, folderEntry.path, criteria, remaining);
+      const folderResults = await searchFolder(
+        client,
+        folderEntry.path,
+        criteria,
+        remaining,
+        keywordFilter
+      );
       results.push(...folderResults);
     } catch {
       // Skip folders that cannot be searched (e.g. \Noselect folders)
     }
   }
 
-  return applyPostFilters(results);
+  return results;
 }
+
+type KeywordFilter = (flags: Set<string>) => boolean;
 
 function formatAddress(entry: { name?: string; address?: string }): string {
   if (entry.name && entry.address) return `${entry.name} <${entry.address}>`;
@@ -113,11 +107,20 @@ async function searchFolder(
   client: ImapFlow,
   folder: string,
   criteria: Record<string, unknown>,
-  maxResults: number
+  maxResults: number,
+  keywordFilter?: KeywordFilter
 ): Promise<SearchResultItem[]> {
   const lock = await client.getMailboxLock(folder, { readOnly: true });
   try {
-    const uids = (await client.search(criteria, { uid: true })) || [];
+    let uids = (await client.search(criteria, { uid: true })) || [];
+    if (keywordFilter && uids.length > 0) {
+      // Filter before paging so maxResults counts only matching messages.
+      const flagged = await client.fetchAll(uids, { uid: true, flags: true }, { uid: true });
+      const matching = new Set(
+        flagged.filter((m) => keywordFilter(m.flags ?? new Set<string>())).map((m) => m.uid)
+      );
+      uids = uids.filter((uid) => matching.has(uid));
+    }
     const pageUids = uids.slice(0, maxResults);
     if (pageUids.length === 0) return [];
     const messages = await client.fetchAll(
